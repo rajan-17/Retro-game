@@ -1,6 +1,25 @@
-# 🕹️ Nexus Retro Arcade
+# 🕹️ Nexus Retro Arcade • Batocera Multi-System Edition
 
-A high-speed, browser-based **Multi-Console Retro Arcade** with an authentic 1980s CRT cabinet interface, official box art for **247 NES / Famicom / Game Boy / Game Boy Color titles**, two-device online & wireless multiplayer, and OWASP Top 10 security hardening.
+A high-speed, browser-based **Multi-Console Retro Arcade** with an authentic 1980s CRT cabinet interface, official box art for **247+ classics**, two-device online & wireless multiplayer, OWASP Top 10 security hardening, and **Batocera-style Multi-System Emulation at locked 60 FPS**.
+
+---
+
+## 🕹️ Supported Consoles & Folder Structure
+
+Drop your backup ROMs into the appropriate `roms/<system>/` folder; the arcade auto-detects them within 5 seconds:
+
+| Console | Directory | Extensions | Core Engine |
+| :--- | :--- | :--- | :--- |
+| **Super Nintendo** | `roms/snes/` | `.smc`, `.sfc` | Snes9x (WASM) |
+| **Sega Genesis / Mega Drive** | `roms/genesis/` | `.md`, `.gen`, `.bin` | Genesis Plus GX (WASM) |
+| **Sega Master System** | `roms/mastersystem/` | `.sms` | Genesis Plus GX (WASM) |
+| **Sega Game Gear** | `roms/gamegear/` | `.gg` | Genesis Plus GX (WASM) |
+| **Game Boy Advance** | `roms/gba/` | `.gba` | mGBA (WASM) |
+| **Atari 2600** | `roms/atari2600/` | `.a26`, `.bin` | Stella (WASM) |
+| **PC Engine / TurboGrafx-16** | `roms/pce/` | `.pce` | Beetle PCE (WASM) |
+| **Sony PlayStation** | `roms/ps1/` | `.chd`, `.pbp`, `.iso`, `.bin` | PCSX-ReARMed (WASM) |
+| **NES / Famicom** | `roms/` or `roms/nes/`| `.nes` | jsnes (JS) |
+| **Game Boy / Color** | `roms/` or `roms/gb/` | `.gb`, `.gbc` | GameBoy (JS) |
 
 ---
 

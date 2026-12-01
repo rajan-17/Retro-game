@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /roms/
+Disallow: /bios/
+Disallow: /emulatorjs/data/cores/
+Disallow: /admin/
+Disallow: /api/analytics
+Sitemap: https://replayx.duckdns.org/sitemap.xml

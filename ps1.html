@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="refresh" content="0; url=batocera.html?console=ps1">
+    <title>PlayStation • Nexus Retro Arcade</title>
+    <script>
+        // Forward query parameters to batocera.html preserving rom & title
+        const params = new URLSearchParams(window.location.search);
+        if (!params.has('console')) params.set('console', 'ps1');
+        window.location.replace('batocera.html?' + params.toString());
+    </script>
+</head>
+<body style="background:#06080e;color:#fff;font-family:monospace;padding:20px;">
+    Redirecting to Batocera Universal Player...
+</body>
+</html>

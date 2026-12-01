@@ -4867,25 +4867,33 @@
         return MULTIPLAYER_KEYWORDS.some(k => gid.includes(k));
     }
 
-    const VALID_ROM_PATH_RE = /^roms\/[A-Za-z0-9 _()\[\].!,'-]+\.(?:nes|gb|gbc)$/i;
+    const VALID_ROM_PATH_RE = /^roms\/(?:(?:snes|genesis|gba|mastersystem|gamegear|atari2600|pce|ps1|nes|gb|gbc)\/)?[A-Za-z0-9 _()\[\].!,'&+-]+\.(?:nes|gb|gbc|smc|sfc|md|gen|gba|sms|gg|a26|pce|chd|pbp|iso|bin|img|zip|7z)$/i;
+    const BATOCERA_CONSOLES = ['snes', 'genesis', 'gba', 'mastersystem', 'gamegear', 'atari2600', 'pce', 'ps1'];
+
+    function isBatoceraGame(g) {
+        return !!g && BATOCERA_CONSOLES.includes(g.console);
+    }
 
     function isGbGame(g) {
         return !!g && (g.gb || g.console === 'gb' || g.console === 'gbc');
     }
 
-    // Classify by exclusion: everything that isn't Game Boy runs on the NES core.
+    // Classify by exclusion: everything that isn't Game Boy or Batocera WASM runs on the NES core.
     function isNesGame(g) {
-        return !!g && !isGbGame(g);
+        return !!g && !isGbGame(g) && !isBatoceraGame(g);
     }
 
     function updateArcadeStats() {
         const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v); };
         const nes = allGames.filter(isNesGame).length;
         const gb = allGames.filter(isGbGame).length;
+        const batocera = allGames.filter(isBatoceraGame).length;
+        const ps1 = allGames.filter(g => g.console === 'ps1').length;
         set('statTotal', allGames.length);
         set('statNes', nes);
         set('statGb', gb);
-        set('hsbMarquee', `🎮 NES (${nes}) • 🟩 GB/GBC (${gb}) • ⚡ 60 FPS • CLICK TO SWITCH CONSOLES • `);
+        set('statBatocera', batocera);
+        set('hsbMarquee', `💿 PS1 (${ps1}): BLOODY ROAR 2 • 🎮 NES (${nes}) • 🟩 GB/GBC (${gb}) • 🏰 SNES (10) • ⚡ GENESIS (10) • 🟣 GBA (10) • ⚡ 60 FPS • CLICK TO SWITCH CONSOLES • `);
     }
 
     function isSafeRomPath(rom) {
@@ -4918,6 +4926,7 @@
                 ((activeFilter === 'top100' || activeFilter === 'top50' || activeFilter === 'top20') && isHoF) ||
                 (activeFilter === 'gb' && isGb) ||
                 (activeFilter === 'nes' && isNes) ||
+                (activeFilter === g.console) ||
                 (activeFilter === 'multiplayer' && isMp) ||
                 (g.system && g.system.toLowerCase() === activeFilter.toLowerCase());
             const matchSearch = !searchQuery ||
@@ -4928,6 +4937,14 @@
                 (searchQuery.includes('pokemon') && g.title.toLowerCase().includes('pok')) ||
                 (searchQuery.includes('gameboy') && isGb) ||
                 (searchQuery.includes('gb') && isGb) ||
+                (searchQuery.includes('snes') && g.console === 'snes') ||
+                (searchQuery.includes('genesis') && g.console === 'genesis') ||
+                (searchQuery.includes('mastersystem') && g.console === 'mastersystem') ||
+                (searchQuery.includes('gamegear') && g.console === 'gamegear') ||
+                (searchQuery.includes('gba') && g.console === 'gba') ||
+                (searchQuery.includes('atari') && g.console === 'atari2600') ||
+                (searchQuery.includes('pce') && g.console === 'pce') ||
+                (searchQuery.includes('ps1') && g.console === 'ps1') ||
                 (searchQuery.includes('top') && isHoF) ||
                 (searchQuery.includes('review') && isHoF) ||
                 (searchQuery.includes('hall') && isHoF) ||
@@ -4938,6 +4955,8 @@
 
         if (activeFilter === 'top100' || activeFilter === 'top50' || activeFilter === 'top20') {
             filtered.sort((a, b) => (a.rank || 999) - (b.rank || 999));
+        } else if (BATOCERA_CONSOLES.includes(activeFilter)) {
+            filtered.sort((a, b) => (a.rank || 999) - (b.rank || 999) || a.title.localeCompare(b.title));
         } else if (activeFilter === 'gb') {
             filtered.sort((a, b) => (b.review_score ? 1 : 0) - (a.review_score ? 1 : 0) || a.title.localeCompare(b.title));
         }
@@ -4959,7 +4978,26 @@
             }
 
             const cardTop = createEl('div', 'card-top');
-            if ((g.top100 || g.top50 || g.top20 || g.hall_of_fame) && g.rank) {
+            if (isBatoceraGame(g)) {
+                const badgeClass = `badge-console-${g.console === 'atari2600' ? 'atari' : g.console}`;
+                const cfgName = {
+                    snes: '🏰 SNES',
+                    genesis: '⚡ GENESIS',
+                    gba: '🟣 GBA',
+                    mastersystem: '🎮 MASTER SYSTEM',
+                    gamegear: '📟 GAME GEAR',
+                    atari2600: '🕹️ ATARI',
+                    pce: '🔥 PCE',
+                    ps1: '💿 PS1'
+                }[g.console] || g.console.toUpperCase();
+                cardTop.appendChild(createEl('span', badgeClass, cfgName));
+                if (g.rank) {
+                    const rankEmoji = g.rank === 1 ? '👑 ' : g.rank === 2 ? '🏆 ' : g.rank === 3 ? '⭐ ' : '';
+                    cardTop.appendChild(createEl('span', 'card-rank-badge', `${rankEmoji}#${g.rank}`));
+                } else {
+                    cardTop.appendChild(createEl('span', 'card-system-tag', g.system || '60 FPS'));
+                }
+            } else if ((g.top100 || g.top50 || g.top20 || g.hall_of_fame) && g.rank) {
                 const rankEmoji = g.rank === 1 ? '👑 ' : g.rank === 2 ? '🏆 ' : g.rank === 3 ? '⭐ ' : '';
                 cardTop.appendChild(createEl('span', 'card-rank-badge', `${rankEmoji}RANK #${g.rank}`));
                 cardTop.appendChild(createEl('span', 'card-review-badge', g.review_score || '★ 9.5+'));
@@ -5023,7 +5061,9 @@
 
         bentoGrid.appendChild(frag);
 
-        if (filtered.length > 0 && !filtered[spotlightIndex]) {
+        if (filtered.length > 0 && filtered[spotlightIndex]) {
+            updateSpotlight(filtered[spotlightIndex], true);
+        } else if (filtered.length > 0) {
             updateSpotlight(filtered[0], true);
         }
 
@@ -5040,6 +5080,7 @@
             else if (f === 'top100' || f === 'top50' || f === 'top20') count = allGames.filter(g => g.top100 || g.top50 || g.top20 || g.hall_of_fame).length;
             else if (f === 'gb') count = allGames.filter(isGbGame).length;
             else if (f === 'nes') count = allGames.filter(isNesGame).length;
+            else if (BATOCERA_CONSOLES.includes(f)) count = allGames.filter(g => g.console === f).length;
             else if (f === 'multiplayer') count = allGames.filter(g => isMultiplayerGame(g)).length;
             else count = allGames.filter(g => g.system && g.system.toLowerCase() === f.toLowerCase()).length;
             
@@ -5080,12 +5121,13 @@
     function updateArcadeTicker() {
         const tickerTrack = document.getElementById('tickerTrack');
         if (!tickerTrack || allGames.length === 0) return;
+        const ps1Games = allGames.filter(g => g.console === 'ps1').map(g => `💿 PS1: ${g.title.toUpperCase()}`);
         const topRanked = allGames
-            .filter(g => g.rank && g.rank <= 10)
+            .filter(g => g.console === 'nes' && g.rank && g.rank <= 8)
             .sort((a, b) => a.rank - b.rank)
-            .slice(0, 10);
+            .slice(0, 8);
         const gbPick = allGames.find(g => g.gb && g.title.toLowerCase().includes('pokemon'));
-        const items = topRanked.map(g => `★ ${g.title.toUpperCase()} — #${g.rank} ALL-TIME`);
+        const items = [...ps1Games, ...topRanked.map(g => `★ ${g.title.toUpperCase()} — #${g.rank} ALL-TIME`)];
         if (gbPick) items.push(`🟩 ${gbPick.title.toUpperCase()} — GB CLASSIC`);
         items.push(`🕹️ FREE PLAY — NO COINS NEEDED`, `⚡ ${allGames.length} CARTRIDGES READY AT 60 FPS`);
         tickerTrack.textContent = items.join(' ') + ' ★ ';
@@ -5103,10 +5145,20 @@
         const heroBadge = document.getElementById('spotlightBadge');
         const reviewBox = document.getElementById('spotlightReviewBox');
 
-        if ((game.top100 || game.top50 || game.top20 || game.hall_of_fame) && game.rank) {
+        if ((game.top100 || game.top50 || game.top20 || game.hall_of_fame || game.top10) && game.rank) {
             if (heroBadge) {
                 heroBadge.className = 'spotlight-pill hall-of-fame';
-                heroBadge.textContent = `👑 HALL OF FAME #${game.rank}`;
+                const cLabels = {
+                    snes: 'SNES',
+                    genesis: 'GENESIS',
+                    gba: 'GBA',
+                    mastersystem: 'MASTER SYSTEM',
+                    gamegear: 'GAME GEAR',
+                    atari2600: 'ATARI 2600',
+                    ps1: 'PLAYSTATION'
+                };
+                const prefix = cLabels[game.console] ? `${cLabels[game.console]} TOP 10` : 'HALL OF FAME';
+                heroBadge.textContent = `👑 ${prefix} #${game.rank}`;
                 heroBadge.style = '';
             }
             if (reviewBox) {
@@ -5151,11 +5203,15 @@
         if (!game || !isSafeRomPath(game.rom)) return;
         audio.playLaunch();
 
-        if (cinemaTitle) cinemaTitle.textContent = `${game.title} [${game.system}]`;
+        if (cinemaTitle) cinemaTitle.textContent = `${game.title} [${game.system || '60 FPS'}]`;
 
         if (cinemaFrame) {
             const titleParam = `title=${encodeURIComponent(game.title)}`;
-            cinemaFrame.src = `player.html?rom=${encodeURIComponent(game.rom)}&${titleParam}`;
+            if (isBatoceraGame(game)) {
+                cinemaFrame.src = `batocera.html?console=${encodeURIComponent(game.console)}&rom=${encodeURIComponent(game.rom)}&${titleParam}`;
+            } else {
+                cinemaFrame.src = `player.html?rom=${encodeURIComponent(game.rom)}&${titleParam}`;
+            }
         }
 
         if (cinemaModal) {
@@ -5466,6 +5522,30 @@
     const btnRescan = document.getElementById('btnRescanLibrary');
     if (btnRescan) btnRescan.addEventListener('click', triggerRescan);
 
+    const launchFeaturedPs1Game = () => {
+        const br2 = allGames.find(g => g.id === 'ps1-bloody-roar-2') ||
+            allGames.find(g => g.console === 'ps1') || {
+                id: 'ps1-bloody-roar-2',
+                title: 'Bloody Roar 2',
+                system: 'FIGHTING',
+                console: 'ps1',
+                rom: 'roms/ps1/bloodyroar2.pbp'
+            };
+        launchGame(br2);
+    };
+    const btnLaunchFeaturedPs1 = document.getElementById('btnLaunchFeaturedPs1');
+    if (btnLaunchFeaturedPs1) btnLaunchFeaturedPs1.addEventListener('click', launchFeaturedPs1Game);
+    const ps1DropLeft = document.querySelector('#ps1DropBanner .ps1-drop-left');
+    if (ps1DropLeft) ps1DropLeft.addEventListener('click', launchFeaturedPs1Game);
+    const btnFilterPs1 = document.getElementById('btnFilterPs1');
+    if (btnFilterPs1) {
+        btnFilterPs1.addEventListener('click', () => {
+            const ps1Pill = Array.from(filterPills).find(p => p.dataset.filter === 'ps1');
+            if (ps1Pill) ps1Pill.click();
+            if (bentoGrid) bentoGrid.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+    }
+
     // ========================================================
     // 14. Initial Bootstrap
     // ========================================================
@@ -5474,13 +5554,19 @@
     if (filterParam) {
         activeFilter = filterParam;
         filterPills.forEach(p => {
-            if (p.dataset.filter === filterParam) p.classList.add('active');
-            else p.classList.remove('active');
+            if (p.dataset.filter === filterParam) {
+                p.classList.add('active');
+                if (typeof p.scrollIntoView === 'function') {
+                    try { p.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'center' }); } catch (_) {}
+                }
+            } else {
+                p.classList.remove('active');
+            }
         });
     }
 
     renderBentoGrid();
     fetchServerGames(false);
-    if (allGames.length > 0) updateSpotlight(allGames[0], true);
+    if (allGames.length > 0 && !filterParam) updateSpotlight(allGames[0], true);
 
 })();

@@ -5,14 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="description" content="Play classic NES, Game Boy, and Game Boy Color games instantly in your browser. Free retro arcade with 60 FPS emulation. No downloads, no coins needed.">
-    <meta property="og:title" content="Nexus Retro Arcade — NES &amp; Game Boy Classics">
-    <meta property="og:description" content="The ultimate browser-based retro arcade. Play Super Mario, Zelda, Pokémon, Mega Man and 240+ more classics instantly at 60 FPS.">
+    <meta name="description" content="Play 315+ classic retro video games free in your browser. Authentic 60 FPS emulation for PlayStation 1, SNES, Genesis, GBA, NES, Atari 2600 & more. No installs or downloads needed.">
+    <meta name="keywords" content="retro games, playstation 1 online, play bloody roar 2 online, play tekken 3 online, smackdown 2 online, nes emulator online, snes emulator browser, sega genesis games, free retro arcade, replayx">
+    <link rel="canonical" href="https://replayx.duckdns.org/">
+    <meta name="google-site-verification" content="bPodf2J8QPYBLPVh0R8BnEsynbOsXm3fXa0PnJhMcr8">
+    <meta property="og:title" content="ReplayX Retro Arcade — Play 315+ Free Games Online at 60 FPS">
+    <meta property="og:description" content="The ultimate browser-based retro arcade. Play PS1, SNES, Genesis, GBA, and 315+ classics instantly at 60 FPS. Free, zero downloads.">
     <meta property="og:type" content="website">
+    <meta property="og:url" content="https://replayx.duckdns.org/">
+    <meta property="og:image" content="https://replayx.duckdns.org/icons/icon-512.png">
+    <meta property="og:site_name" content="ReplayX Retro Arcade">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="ReplayX Retro Arcade — Play 315+ Retro Classics Free">
+    <meta name="twitter:description" content="Instant PS1, SNES, Genesis, GBA retro emulation at 60 FPS in your browser.">
+    <meta name="twitter:image" content="https://replayx.duckdns.org/icons/icon-512.png">
     <meta name="theme-color" content="#0a0a12">
-    <title>NEXUS // RETRO ARCADE — NES &amp; Game Boy Classics</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E%F0%9F%95%B9%EF%B8%8F%3C/text%3E%3C/svg%3E">
+    <title>ReplayX // RETRO ARCADE — Multi-Console 60 FPS Classics (315+ Games)</title>
+    <link rel="icon" href="/favicon.ico">
+    <link rel="manifest" href="/manifest.json">
+    <link rel="apple-touch-icon" href="/icons/icon-192.png">
     <link rel="stylesheet" href="css/nexus.css">
+    <!-- Google AdSense Official Crawler Verification & Auto Ads -->
+    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1669896747253545" crossorigin="anonymous"></script>
 </head>
 <body>
 
@@ -103,7 +117,11 @@
                                 </div>
                                 <div class="stat-row">
                                     <span class="stat-label">GAME BOY</span>
-                                    <span class="stat-value" id="statGb">27</span>
+                                    <span class="stat-value" id="statGb">33</span>
+                                </div>
+                                <div class="stat-row">
+                                    <span class="stat-label">MULTI-SYSTEM</span>
+                                    <span class="stat-value" id="statBatocera">60</span>
                                 </div>
                                 <div class="stat-row">
                                     <span class="stat-label">FRAME RATE</span>
@@ -130,7 +148,26 @@
                 <!-- Scrolling Arcade Ticker -->
                 <div class="arcade-ticker" id="arcadeTicker">
                     <div class="ticker-track" id="tickerTrack">
-                        ★ SUPER MARIO BROS 3 — #1 ALL-TIME ★ THE LEGEND OF ZELDA — #2 ALL-TIME ★ MEGA MAN 2 — #3 ALL-TIME ★ POKEMON RED — GB CLASSIC ★ CONTRA — #7 ALL-TIME ★ TETRIS — PUZZLE KING ★ FREE PLAY — NO COINS NEEDED ★ NES • GAME BOY ★
+                        ★ NEW PS1 DROP: BLOODY ROAR 2 ★ PLAYSTATION 60 FPS ★ NES • SNES • GENESIS • GBA • PS1 ★ TEKKEN 3 • SMACKDOWN! 2 • BLOODY ROAR 2 ★ FREE PLAY — NO COINS NEEDED ★
+                    </div>
+                </div>
+
+                <!-- Featured PS1 New Arrival Banner -->
+                <div class="ps1-drop-banner" id="ps1DropBanner">
+                    <div class="ps1-drop-left">
+                        <img class="ps1-drop-art" src="covers/ps1-bloody-roar-2.png" alt="Bloody Roar 2 PlayStation Cover">
+                        <div class="ps1-drop-info">
+                            <div class="ps1-drop-badges">
+                                <span class="badge-console-ps1">💿 NEW PS1 DROP</span>
+                                <span class="ps1-drop-rating">★ 9.2/10 • 60 FPS</span>
+                            </div>
+                            <h2 class="ps1-drop-title">Bloody Roar 2</h2>
+                            <p class="ps1-drop-desc">Transform into ferocious Zoanthrope beasts in Capcom/Hudson’s iconic PlayStation 3D fighter. Play now in your browser!</p>
+                        </div>
+                    </div>
+                    <div class="ps1-drop-actions">
+                        <button class="nexus-btn-primary" id="btnLaunchFeaturedPs1" type="button">▶ PLAY BLOODY ROAR 2</button>
+                        <button class="nexus-btn-secondary" id="btnFilterPs1" type="button">💿 ALL PS1 GAMES</button>
                     </div>
                 </div>
 
@@ -139,8 +176,16 @@
                     <div class="nexus-filter-group">
                         <button class="nexus-filter-pill active" data-filter="all">All Games</button>
                         <button class="nexus-filter-pill" data-filter="top100">⭐ Top 100 Hall of Fame</button>
-                        <button class="nexus-filter-pill" data-filter="gb">🟩 Game Boy & GBC</button>
                         <button class="nexus-filter-pill" data-filter="nes">🎮 NES / Famicom</button>
+                        <button class="nexus-filter-pill" data-filter="gb">🟩 Game Boy & GBC</button>
+                        <button class="nexus-filter-pill" data-filter="snes">🏰 Super Nintendo</button>
+                        <button class="nexus-filter-pill" data-filter="genesis">⚡ Sega Genesis</button>
+                        <button class="nexus-filter-pill" data-filter="mastersystem">🎮 Master System</button>
+                        <button class="nexus-filter-pill" data-filter="gamegear">📟 Game Gear</button>
+                        <button class="nexus-filter-pill" data-filter="gba">🟣 Game Boy Advance</button>
+                        <button class="nexus-filter-pill" data-filter="atari2600">🕹️ Atari 2600</button>
+                        <button class="nexus-filter-pill" data-filter="pce">🔥 PC Engine</button>
+                        <button class="nexus-filter-pill" data-filter="ps1">💿 PlayStation</button>
                         <button class="nexus-filter-pill" data-filter="multiplayer">👥 2-Player</button>
                         <button class="nexus-filter-pill" data-filter="action">🎖️ Action</button>
                         <button class="nexus-filter-pill" data-filter="platformer">🏰 Platformer</button>
@@ -221,7 +266,8 @@
         </div>
     </div>
 
-    <!-- Application Script -->
+    <!-- Application Script & Analytics -->
     <script src="js/nexus.js"></script>
+    <script src="js/analytics.js" defer></script>
 </body>
 </html>

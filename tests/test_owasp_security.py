@@ -108,7 +108,13 @@ def run_suite():
             "/public_url.txt",
             "/../../etc/passwd",
             "/%2e%2e/etc/passwd",
-            "/server.py",
+            "/roms/snes/..%2F..%2Fserver.py",
+            "/roms/genesis/..%2F..%2Fserver.py",
+            "/roms/ps1/..%2F..%2Fserver.py",
+            "/bios/.gitkeep",
+            "/emulatorjs/data/LICENSE",
+            "/admin_token.txt",
+            "/analytics.db",
         ]
         for p in blocked_paths:
             try:
@@ -135,17 +141,30 @@ def run_suite():
                 assert "onerror=" not in body.lower(), f"Inline onerror in {page}"
         print("[PASS] A05/A03: Strict CSP & OWASP security headers verified on all pages")
 
+        # 2b. Batocera player: EmulatorJS needs eval/WebAssembly/blob workers, so it gets a scoped CSP.
+        for page in ["/batocera.html", "/emulatorjs/data/loader.js"]:
+            with urllib.request.urlopen(BASE_URL + page, timeout=4) as r:
+                assert r.status == 200, page
+                hdrs = {k.lower(): v for k, v in r.headers.items()}
+                csp = hdrs.get("content-security-policy", "")
+                assert "script-src 'self' blob:" in csp and "'wasm-unsafe-eval'" in csp, csp
+                assert "frame-ancestors 'self'" in csp and "object-src 'none'" in csp, csp
+                assert "http:" not in csp and "https:" not in csp, f"Batocera CSP allows remote origins: {csp}"
+                assert hdrs.get("x-content-type-options") == "nosniff"
+                if page.endswith(".html"):
+                    body = r.read().decode("utf-8")
+                    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", body, re.I), f"Inline script in {page}"
+        print("[PASS] A05: Batocera WASM CSP relaxation is scoped to /batocera.html + /emulatorjs/ only")
+
         # 3. Functional API & Active Assets
-        # Catalog = 253 NES/Famicom/Game Boy titles.
         with urllib.request.urlopen(BASE_URL + "/api/games", timeout=4) as r:
             games = json.loads(r.read().decode("utf-8"))
-        assert len(games) == 253, f"Expected 253 NES/GB games, got {len(games)}"
-        assert all(not g.get("ps1") for g in games), "Found unexpected PS1 games in catalog"
+        assert len(games) >= 253, f"Expected at least 253 games, got {len(games)}"
         assert len({g["id"] for g in games}) == len(games), "Duplicate game ids in catalog"
-        for asset in ["/js/nexus.js", "/js/player.js", "/js/controller.js", "/js/netplay.js", "/js/qr.js", "/css/nexus.css"]:
+        for asset in ["/js/nexus.js", "/js/player.js", "/js/controller.js", "/js/netplay.js", "/js/qr.js", "/css/nexus.css", "/js/batocera.js"]:
             with urllib.request.urlopen(BASE_URL + asset, timeout=4) as r:
                 assert r.status == 200, f"Asset {asset} failed"
-        print(f"[PASS] Functional: {len(games)} NES/GB titles & all active assets verified")
+        print(f"[PASS] Functional: {len(games)} games catalog & all active assets verified")
 
         # 4. A07: CSWSH Origin check
         s_evil, resp_evil = ws_connect(origin="https://evil.attacker")
@@ -183,6 +202,77 @@ def run_suite():
         c1.close()
         c2.close()
         print(f"[PASS] A02/A03: Malicious ROM blocked, 6-char room ({code}) & P2 relay verified")
+
+        # 6. SEO Assets, Analytics Event Logging & Protected Dashboard Verification
+        with urllib.request.urlopen(BASE_URL + "/robots.txt", timeout=4) as r:
+            assert r.status == 200
+            assert "replayx.duckdns.org/sitemap.xml" in r.read().decode("utf-8")
+
+        with urllib.request.urlopen(BASE_URL + "/sitemap.xml", timeout=4) as r:
+            assert r.status == 200
+            assert "<loc>https://replayx.duckdns.org/</loc>" in r.read().decode("utf-8")
+
+        with urllib.request.urlopen(BASE_URL + "/manifest.json", timeout=4) as r:
+            assert r.status == 200
+            manifest_data = json.loads(r.read().decode("utf-8"))
+            assert "ReplayX" in manifest_data["name"]
+
+        for static_seo in ["/icons/icon-192.png", "/icons/icon-512.png", "/favicon.ico", "/admin/dashboard.html"]:
+            with urllib.request.urlopen(BASE_URL + static_seo, timeout=4) as r:
+                assert r.status == 200, f"Failed to fetch {static_seo}"
+
+        # AdSense ads.txt verification
+        with urllib.request.urlopen(BASE_URL + "/ads.txt", timeout=4) as r:
+            assert r.status == 200
+            ads_txt_content = r.read().decode("utf-8")
+            assert "pub-1669896747253545" in ads_txt_content
+
+        # Analytics & AdSense client integration verification
+        with urllib.request.urlopen(BASE_URL + "/js/analytics.js", timeout=4) as r:
+            assert r.status == 200
+            analytics_js = r.read().decode("utf-8")
+            assert "ca-pub-1669896747253545" in analytics_js
+            assert "G-FT7DYXPC7M" in analytics_js
+
+        # Google Search Console site verification meta tag
+        with urllib.request.urlopen(BASE_URL + "/", timeout=4) as r:
+            assert r.status == 200
+            index_html = r.read().decode("utf-8")
+            assert "bPodf2J8QPYBLPVh0R8BnEsynbOsXm3fXa0PnJhMcr8" in index_html
+
+        # Analytics Event POST
+        post_req = urllib.request.Request(
+            BASE_URL + "/api/event",
+            data=json.dumps({"event": "page_view", "game_id": "test_game", "console": "nes"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(post_req, timeout=4) as r:
+            assert r.status == 200
+            res = json.loads(r.read().decode("utf-8"))
+            assert res.get("success") is True
+
+        # Analytics GET without token -> 401
+        try:
+            urllib.request.urlopen(BASE_URL + "/api/analytics", timeout=4)
+            raise AssertionError("Expected 401 Unauthorized for /api/analytics without token")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, f"Expected 401, got {e.code}"
+
+        # Analytics GET with valid token -> 200
+        token_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "admin_token.txt")
+        with open(token_path, "r") as tf:
+            admin_tok = tf.read().strip()
+
+        auth_req = urllib.request.Request(
+            BASE_URL + "/api/analytics",
+            headers={"Authorization": f"Bearer {admin_tok}"}
+        )
+        with urllib.request.urlopen(auth_req, timeout=4) as r:
+            assert r.status == 200
+            stats = json.loads(r.read().decode("utf-8"))
+            assert "summary" in stats and "daily_stats" in stats and "top_games" in stats
+
+        print("[PASS] SEO & Analytics: robots, sitemap, manifest, icons, /api/event & auth dashboard verified")
         print("=== CI SECURITY & FUNCTIONAL SUITE PASSED ===")
     finally:
         proc.terminate()

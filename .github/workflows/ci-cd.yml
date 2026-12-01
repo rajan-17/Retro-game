@@ -36,6 +36,7 @@ jobs:
           node -c js/controller.js
           node -c js/netplay.js
           node -c js/qr.js
+          node -c js/batocera.js
 
       - name: Run Automated OWASP Top 10 & Multiplayer Verification
         run: python3 tests/test_owasp_security.py

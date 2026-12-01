@@ -17,6 +17,7 @@ import base64
 import struct
 import secrets
 import shutil
+import sqlite3
 
 from collections import defaultdict, deque
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -25,6 +26,204 @@ BASE_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 ROMS_DIR = os.path.realpath(os.path.join(BASE_DIR, 'roms'))
 GAMES_JSON = os.path.join(BASE_DIR, 'games.json')
 SECURITY_LOG = os.path.join(BASE_DIR, 'security.log')
+ANALYTICS_DB = os.path.join(BASE_DIR, 'analytics.db')
+ADMIN_TOKEN_FILE = os.path.join(BASE_DIR, 'admin_token.txt')
+ANALYTICS_LOCK = threading.Lock()
+
+
+def get_admin_token():
+    """Retrieve or initialize persistent secure admin bearer token."""
+    if os.path.isfile(ADMIN_TOKEN_FILE):
+        try:
+            with open(ADMIN_TOKEN_FILE, 'r') as f:
+                tok = f.read().strip()
+                if len(tok) >= 32:
+                    return tok
+        except Exception:
+            pass
+    tok = secrets.token_hex(24)
+    try:
+        with open(ADMIN_TOKEN_FILE, 'w') as f:
+            f.write(tok)
+        os.chmod(ADMIN_TOKEN_FILE, 0o600)
+    except Exception:
+        pass
+    return tok
+
+
+def init_analytics_db():
+    """Initialize SQLite schema for privacy-preserving server-side analytics."""
+    with ANALYTICS_LOCK:
+        conn = sqlite3.connect(ANALYTICS_DB, timeout=10.0)
+        c = conn.cursor()
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT DEFAULT (datetime('now')),
+                event TEXT NOT NULL,
+                game_id TEXT,
+                console TEXT,
+                client_ip TEXT,
+                user_agent TEXT,
+                duration_sec INTEGER DEFAULT 0
+            )
+        ''')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_events_event ON events(event)')
+        conn.commit()
+        conn.close()
+
+
+init_analytics_db()
+
+
+def log_analytics_event(event, game_id="", console="", client_ip="", user_agent="", duration=0):
+    """Log an analytics event safely with thread lock."""
+    try:
+        with ANALYTICS_LOCK:
+            conn = sqlite3.connect(ANALYTICS_DB, timeout=5.0)
+            c = conn.cursor()
+            c.execute(
+                'INSERT INTO events (event, game_id, console, client_ip, user_agent, duration_sec) VALUES (?, ?, ?, ?, ?, ?)',
+                (str(event)[:50], str(game_id)[:100], str(console)[:50], str(client_ip)[:45], str(user_agent)[:200], int(duration or 0))
+            )
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+
+def get_analytics_summary():
+    """Aggregate analytics stats for admin dashboard."""
+    with ANALYTICS_LOCK:
+        conn = sqlite3.connect(ANALYTICS_DB, timeout=5.0)
+        c = conn.cursor()
+
+        def get_count(sql, params=()):
+            c.execute(sql, params)
+            r = c.fetchone()
+            return r[0] if r else 0
+
+        total_views = get_count("SELECT COUNT(*) FROM events WHERE event='page_view'")
+        views_today = get_count("SELECT COUNT(*) FROM events WHERE event='page_view' AND date(ts) = date('now')")
+        views_7d = get_count("SELECT COUNT(*) FROM events WHERE event='page_view' AND date(ts) >= date('now', '-7 days')")
+        views_30d = get_count("SELECT COUNT(*) FROM events WHERE event='page_view' AND date(ts) >= date('now', '-30 days')")
+
+        total_plays = get_count("SELECT COUNT(*) FROM events WHERE event='game_start'")
+        plays_today = get_count("SELECT COUNT(*) FROM events WHERE event='game_start' AND date(ts) = date('now')")
+        plays_7d = get_count("SELECT COUNT(*) FROM events WHERE event='game_start' AND date(ts) >= date('now', '-7 days')")
+        plays_30d = get_count("SELECT COUNT(*) FROM events WHERE event='game_start' AND date(ts) >= date('now', '-30 days')")
+
+        uniques_today = get_count("SELECT COUNT(DISTINCT client_ip) FROM events WHERE date(ts) = date('now')")
+        uniques_7d = get_count("SELECT COUNT(DISTINCT client_ip) FROM events WHERE date(ts) >= date('now', '-7 days')")
+        uniques_all = get_count("SELECT COUNT(DISTINCT client_ip) FROM events")
+
+        est_rev_today = round((views_today * 0.0015) + (plays_today * 0.005), 2)
+        est_rev_7d = round((views_7d * 0.0015) + (plays_7d * 0.005), 2)
+        est_rev_30d = round((views_30d * 0.0015) + (plays_30d * 0.005), 2)
+        est_rev_total = round((total_views * 0.0015) + (total_plays * 0.005), 2)
+
+        c.execute('''
+            SELECT date(ts) as day,
+                   COUNT(CASE WHEN event='page_view' THEN 1 END) as views,
+                   COUNT(CASE WHEN event='game_start' THEN 1 END) as plays,
+                   COUNT(DISTINCT client_ip) as uniques
+            FROM events
+            WHERE date(ts) >= date('now', '-13 days')
+            GROUP BY date(ts)
+            ORDER BY date(ts) ASC
+        ''')
+        rows = c.fetchall()
+        daily_map = {r[0]: {"date": r[0], "views": r[1], "plays": r[2], "uniques": r[3], "revenue": round((r[1]*0.0015)+(r[2]*0.005), 2)} for r in rows}
+
+        import datetime
+        daily_stats = []
+        base = datetime.date.today()
+        for i in range(13, -1, -1):
+            d = (base - datetime.timedelta(days=i)).isoformat()
+            daily_stats.append(daily_map.get(d, {"date": d, "views": 0, "plays": 0, "uniques": 0, "revenue": 0.0}))
+
+        c.execute('''
+            SELECT game_id, console, COUNT(*) as plays
+            FROM events
+            WHERE event='game_start' AND game_id != ''
+            GROUP BY game_id, console
+            ORDER BY plays DESC
+            LIMIT 15
+        ''')
+        top_games_raw = c.fetchall()
+
+        c.execute('''
+            SELECT console, COUNT(*) as plays
+            FROM events
+            WHERE event='game_start' AND console != ''
+            GROUP BY console
+            ORDER BY plays DESC
+        ''')
+        console_raw = c.fetchall()
+
+        c.execute('SELECT ts, event, game_id, console, client_ip, duration_sec FROM events ORDER BY id DESC LIMIT 20')
+        recent_raw = c.fetchall()
+        recent_events = [
+            {"ts": r[0], "event": r[1], "game_id": r[2], "console": r[3], "client_ip": (r[4][:7] + "..." if len(r[4]) > 7 else r[4]), "duration": r[5]}
+            for r in recent_raw
+        ]
+
+        conn.close()
+
+    cached = get_cached_games(force_rescan=False)
+    meta_lookup = {g.get("id"): g for g in cached}
+    top_games = []
+    for gid, cons, plays in top_games_raw:
+        info = meta_lookup.get(gid, {})
+        top_games.append({
+            "id": gid,
+            "title": info.get("title", gid),
+            "console": cons or info.get("console", "retro"),
+            "cover": info.get("cover", ""),
+            "plays": plays
+        })
+
+    console_stats = [{"console": c or "other", "plays": p} for c, p in console_raw]
+
+    return {
+        "summary": {
+            "total_views": total_views,
+            "views_today": views_today,
+            "views_7d": views_7d,
+            "views_30d": views_30d,
+            "total_plays": total_plays,
+            "plays_today": plays_today,
+            "plays_7d": plays_7d,
+            "plays_30d": plays_30d,
+            "uniques_today": uniques_today,
+            "uniques_7d": uniques_7d,
+            "uniques_all": uniques_all,
+            "est_rev_today": est_rev_today,
+            "est_rev_7d": est_rev_7d,
+            "est_rev_30d": est_rev_30d,
+            "est_rev_total": est_rev_total,
+        },
+        "daily_stats": daily_stats,
+        "top_games": top_games,
+        "console_stats": console_stats,
+        "recent_events": recent_events,
+    }
+
+
+def export_analytics_csv():
+    """Export analytics records as CSV bytes."""
+    with ANALYTICS_LOCK:
+        conn = sqlite3.connect(ANALYTICS_DB, timeout=5.0)
+        c = conn.cursor()
+        c.execute('SELECT id, ts, event, game_id, console, client_ip, duration_sec FROM events ORDER BY id ASC')
+        rows = c.fetchall()
+        conn.close()
+    lines = ["id,timestamp,event,game_id,console,client_ip,duration_sec"]
+    for r in rows:
+        lines.append(f'{r[0]},"{r[1]}","{r[2]}","{r[3]}","{r[4]}","{r[5]}",{r[6]}')
+    return "\n".join(lines).encode("utf-8")
+
 
 # Security Constants (OWASP Top 10 Hardening)
 ALLOWED_ROOT_FILES = {
@@ -32,7 +231,17 @@ ALLOWED_ROOT_FILES = {
     '/index.html': 'index.html',
     '/player.html': 'player.html',
     '/controller.html': 'controller.html',
+    '/batocera.html': 'batocera.html',
+    '/ps1.html': 'ps1.html',
     '/games.json': 'games.json',
+    '/robots.txt': 'robots.txt',
+    '/sitemap.xml': 'sitemap.xml',
+    '/manifest.json': 'manifest.json',
+    '/favicon.ico': 'favicon.ico',
+    '/ads.txt': 'ads.txt',
+    '/admin': 'admin/dashboard.html',
+    '/admin/': 'admin/dashboard.html',
+    '/admin/dashboard.html': 'admin/dashboard.html',
 }
 ALLOWED_JS_FILES = {
     '/js/nexus.js',
@@ -42,23 +251,45 @@ ALLOWED_JS_FILES = {
     '/js/controller.js',
     '/js/emulator/jsnes.min.js',
     '/js/emulator/gameboy.min.js',
+    '/js/batocera.js',
+    '/js/ps1.js',
+    '/js/analytics.js',
+    '/js/dashboard.js',
 }
-VALID_ROM_PATH_RE = re.compile(r'^roms/[A-Za-z0-9 _()\[\].!,\'-]+\.(?:nes|gb|gbc)$', re.IGNORECASE)
+VALID_ROM_PATH_RE = re.compile(
+    r'^roms/(?:(?:snes|genesis|gba|mastersystem|gamegear|atari2600|pce|ps1|nes|gb|gbc)/)?[A-Za-z0-9 _()\[\].!,\'&+-]+\.(?:nes|gb|gbc|smc|sfc|md|gen|gba|sms|gg|a26|pce|chd|pbp|iso|bin|img|zip|7z)$',
+    re.IGNORECASE
+)
 VALID_DATA_IMAGE_RE = re.compile(r'^data:image/(?:webp|png|jpeg);base64,[A-Za-z0-9+/=]+$')
 CSP_HEADER = (
     "default-src 'self'; "
-    "script-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://pagead2.googlesyndication.com https://www.google-analytics.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
     "font-src 'self' https://fonts.gstatic.com; "
-    "img-src 'self' data: blob:; "
+    "img-src 'self' data: blob: https://pagead2.googlesyndication.com https://*.google-analytics.com https://*.doubleclick.net; "
     "media-src 'self' blob: mediastream:; "
-    "connect-src 'self' ws: wss:; "
-    "frame-src 'self'; "
+    "connect-src 'self' ws: wss: https://www.google-analytics.com https://*.google-analytics.com https://*.googlesyndication.com https://pagead2.googlesyndication.com https://*.doubleclick.net; "
+    "frame-src 'self' https://googleads.g.doubleclick.net https://tpc.googlesyndication.com https://www.google.com; "
     "frame-ancestors 'self'; "
     "object-src 'none'; "
     "base-uri 'self'; "
     "form-action 'self'"
 )
+BATOCERA_CSP_HEADER = (
+    "default-src 'self' blob:; "
+    "script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "font-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self' blob:; "
+    "frame-ancestors 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+EMULATORJS_EXTS = ('.js', '.css', '.wasm', '.data', '.png', '.json', '.html')
+PS1_BIOS_FILES = ('scph5501.bin', 'scph5500.bin', 'scph5502.bin', 'scph1001.bin')
 EXTRA_MIME_TYPES = {
     '.zip': 'application/zip',
 }
@@ -2396,6 +2627,1288 @@ TOP_GAMEBOY_CLASSICS = [
 TOP_20_HALL_OF_FAME = TOP_100_HALL_OF_FAME
 TOP_20_HALL_OF_FAME = TOP_50_HALL_OF_FAME
 
+# ========================================================
+# Top 10 Classics for Multi-System Platforms (Batocera Hub)
+# ========================================================
+
+TOP_SNES_CLASSICS = [
+    {
+        'id': 'snes-chrono-trigger',
+        'match_keys': ['chrono trigger', 'chrono-trigger', 'chronotrigger'],
+        'title': 'Chrono Trigger',
+        'sub': 'SNES Rank #1 • Time-Travel RPG',
+        'system': 'RPG',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 IGN #1',
+        'review_quote': 'The crown jewel of 16-bit RPGs with unprecedented narrative branching, Toriyama art, and Mitsuda score.',
+        'icon': '⏳',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Chrono Trigger (USA).sfc',
+        'desc': 'Travel through time from 65,000,000 BC to 2300 AD with Crono and his companions to avert global catastrophe.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-super-mario-world',
+        'match_keys': ['super mario world', 'super-mario-world', 'smw'],
+        'title': 'Super Mario World',
+        'sub': 'SNES Rank #2 • 16-Bit Platformer',
+        'system': 'PLATFORMER',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 GameSpot',
+        'review_quote': 'The definitive 2D Mario platformer introducing Yoshi, secret exits, and the Star World.',
+        'icon': '🦖',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Super Mario World (USA).sfc',
+        'desc': 'Explore Dinosaur Land across 96 exits, ride Yoshi, discover secret ghost houses, and rescue Princess Toadstool.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-zelda-link-to-the-past',
+        'match_keys': ['link to the past', 'zelda - a link to the past', 'alttp', 'legend of zelda, the - a link to the past'],
+        'title': 'The Legend of Zelda: A Link to the Past',
+        'sub': 'SNES Rank #3 • Action Adventure',
+        'system': 'ADVENTURE',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 Nintendo Power',
+        'review_quote': 'The quintessential action-adventure formula: dual Light and Dark Worlds with unmatched dungeon puzzle design.',
+        'icon': '🗡️',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Legend of Zelda, The - A Link to the Past (USA).sfc',
+        'desc': 'Journey between the Light World and the corrupt Dark World to obtain the Master Sword and vanquish Ganon.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-super-metroid',
+        'match_keys': ['super metroid', 'super-metroid', 'metroid 3', 'metroid3'],
+        'title': 'Super Metroid',
+        'sub': 'SNES Rank #4 • Atmospheric Exploration',
+        'system': 'ADVENTURE',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.9/10 IGN #1 SNES',
+        'review_quote': 'Created the Metroidvania genre: peerless isolation, non-verbal environmental storytelling, and tight control.',
+        'icon': '🚀',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Super Metroid (JU) [!].sfc',
+        'desc': 'Descend into the cavernous depths of planet Zebes as bounty hunter Samus Aran to retrieve the infant Metroid.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-final-fantasy-vi',
+        'match_keys': ['final fantasy iii', 'final fantasy 3', 'final fantasy vi', 'final fantasy 6', 'ff3', 'ff6'],
+        'title': 'Final Fantasy VI',
+        'sub': 'SNES Rank #5 • Steampunk Epic RPG',
+        'system': 'RPG',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 IGN Masterpiece',
+        'review_quote': 'A sprawling ensemble narrative featuring Kefka, opera sequences, and the catastrophic World of Ruin.',
+        'icon': '🔮',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Final Fantasy III (USA) (Rev 1).sfc',
+        'desc': 'Rebel against the Gestahlian Empire across an unforgettable ensemble cast in an industrial steampunk world.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-donkey-kong-country-2',
+        'match_keys': ['donkey kong country 2', 'dkc2', 'diddy kong quest', "diddy's kong quest"],
+        'title': "Donkey Kong Country 2: Diddy's Kong Quest",
+        'sub': 'SNES Rank #6 • Rareware Platformer',
+        'system': 'PLATFORMER',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 GamePro',
+        'review_quote': "David Wise's ethereal atmospheric soundtrack paired with Rare's most tightly tuned level design.",
+        'icon': '🍌',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': "roms/snes/Donkey Kong Country 2 - Diddy's Kong Quest (USA) (En,Fr).sfc",
+        'desc': 'Rescue Donkey Kong from Captain K. Rool on Crocodile Isle playing as Diddy Kong and Dixie Kong.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-street-fighter-ii-turbo',
+        'match_keys': ['street fighter ii turbo', 'street fighter 2 turbo', 'sf2 turbo', 'hyper fighting'],
+        'title': 'Street Fighter II Turbo',
+        'sub': 'SNES Rank #7 • Competitive Fighting',
+        'system': 'FIGHTING',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 EGM',
+        'review_quote': 'The apex of competitive arcade fighting brought home with blazing speed and championship balance.',
+        'icon': '🥊',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Street Fighter II Turbo (USA).sfc',
+        'desc': 'Master Ryu, Ken, Chun-Li, and the Four Grand Masters at hyper turbo speed in the definitive home port.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-mega-man-x',
+        'match_keys': ['mega man x', 'megaman x', 'megaman-x'],
+        'title': 'Mega Man X',
+        'sub': 'SNES Rank #8 • Cybernetic Action',
+        'system': 'ACTION',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 IGN',
+        'review_quote': 'Reinvented Mega Man with wall-jumping, dash mechanics, armor upgrades, and blistering soundtrack.',
+        'icon': '🤖',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Mega Man X (USA) (Rev 1).sfc',
+        'desc': 'Hunt Maverick reploids across post-apocalyptic stages with wall kicks, weapon stealing, and hidden armor capsules.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-super-mario-kart',
+        'match_keys': ['super mario kart', 'mario kart snes', 'smk'],
+        'title': 'Super Mario Kart',
+        'sub': 'SNES Rank #9 • Mode 7 Kart Racing',
+        'system': 'ARCADE',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 Edge',
+        'review_quote': 'Birth of the kart-racing genre: Mode 7 pseudo-3D rotation, red shells, and legendary Battle Mode.',
+        'icon': '🏎️',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/Super Mario Kart (USA).sfc',
+        'desc': 'Race across 20 Mode 7 tracks or duel friends in balloon battle arenas with 8 classic Nintendo characters.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    },
+    {
+        'id': 'snes-earthbound',
+        'match_keys': ['earthbound', 'mother 2', 'earth bound'],
+        'title': 'EarthBound',
+        'sub': 'SNES Rank #10 • Cult Classic RPG',
+        'system': 'RPG',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 Nintendo Life',
+        'review_quote': "Shigesato Itoi's quirky, deeply emotional satire of 1990s Americana with rolling HP meters and PSI powers.",
+        'icon': '🛸',
+        'color': '#a78bfa',
+        'gradient': 'radial-gradient(circle at 75% 25%, #4c1d95 0%, #06080e 70%)',
+        'default_rom': 'roms/snes/EarthBound (USA).sfc',
+        'desc': 'Ness and his friends battle alien evil Giygas using baseball bats, frying pans, and psychic powers across Eagleland.',
+        'console': 'snes',
+        'core': 'snes',
+        'snes': True
+    }
+]
+
+TOP_GENESIS_CLASSICS = [
+    {
+        'id': 'genesis-sonic-the-hedgehog-2',
+        'match_keys': ['sonic the hedgehog 2', 'sonic 2', 'sonic-2'],
+        'title': 'Sonic the Hedgehog 2',
+        'sub': 'Genesis Rank #1 • Blast Processing Platformer',
+        'system': 'PLATFORMER',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 GamePro',
+        'review_quote': 'Introduced the spin dash and Tails: the pinnacle of Genesis speed, level design, and Blast Processing.',
+        'icon': '🦔',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Sonic The Hedgehog 2 (World) (Rev A).md',
+        'desc': "Blast through Chemical Plant and Casino Night with Sonic and Tails to stop Dr. Robotnik's Death Egg.",
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-streets-of-rage-2',
+        'match_keys': ['streets of rage 2', 'streets of rage ii', 'sor2', 'bare knuckle ii'],
+        'title': 'Streets of Rage 2',
+        'sub': "Genesis Rank #2 • Legendary Beat-'Em-Up",
+        'system': 'ACTION',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.8/10 Mean Machines',
+        'review_quote': "Yuzo Koshiro's ground-breaking club techno soundtrack and the gold standard for side-scrolling beat-'em-ups.",
+        'icon': '👊',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Streets of Rage II (USA).md',
+        'desc': "Axel, Blaze, Skate, and Max fight through Mr. X's syndicates in the ultimate arcade-quality brawler.",
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-gunstar-heroes',
+        'match_keys': ['gunstar heroes', 'gunstar-heroes'],
+        'title': 'Gunstar Heroes',
+        'sub': 'Genesis Rank #3 • Treasure Run & Gun',
+        'system': 'ACTION',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.6/10 EGM',
+        'review_quote': "Treasure's masterpiece: combining weapon elements, giant multi-jointed bosses, and screen-filling explosions.",
+        'icon': '💥',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Gunstar Heroes (USA).md',
+        'desc': 'Combine 4 elemental shot types into 14 distinct weapons while grappling and tossing enemies in frantic run-and-gun combat.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-shinobi-iii',
+        'match_keys': ['shinobi iii', 'shinobi 3', 'return of the ninja master'],
+        'title': 'Shinobi III: Return of the Ninja Master',
+        'sub': 'Genesis Rank #4 • Ninja Action Masterpiece',
+        'system': 'ACTION',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 Game Players',
+        'review_quote': 'Flawless ninja platforming: wall jumps, horse riding, hoverboarding, and sublime shuriken combat.',
+        'icon': '🥷',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Shinobi III - Return of the Ninja Master (USA).md',
+        'desc': 'Joe Musashi battles the Neo Zeed syndicate across horseback chases, bio-laboratories, and sky fortresses.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-phantasy-star-iv',
+        'match_keys': ['phantasy star iv', 'phantasy star 4', 'end of the millennium'],
+        'title': 'Phantasy Star IV',
+        'sub': 'Genesis Rank #5 • Manga-Style Sci-Fi RPG',
+        'system': 'RPG',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.7/10 RPGFan',
+        'review_quote': 'A sci-fi RPG magnum opus with comic panel cutscenes, macro combat combinations, and deep tragedy.',
+        'icon': '🌌',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Phantasy Star IV (USA).md',
+        'desc': 'Chaz Ashley and hunters uncover the ancient bio-monster plague threatening the Algo solar system.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-castlevania-bloodlines',
+        'match_keys': ['castlevania bloodlines', 'castlevania: bloodlines', 'vampire killer'],
+        'title': 'Castlevania: Bloodlines',
+        'sub': 'Genesis Rank #6 • Gothic Action Horror',
+        'system': 'ACTION',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.3/10 GamePro',
+        'review_quote': "Michiru Yamane's soaring score and brilliant European stages with John Morris and Eric Lecarde.",
+        'icon': '🦇',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Castlevania - Bloodlines (USA).md',
+        'desc': 'Battle Countess Bartley across World War I-era Europe using the Vampire Killer whip and Alcarde spear.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-sonic-3-and-knuckles',
+        'match_keys': ['sonic 3 & knuckles', 'sonic 3 and knuckles', 'sonic & knuckles'],
+        'title': 'Sonic 3 & Knuckles',
+        'sub': 'Genesis Rank #7 • Lock-On Mega Platformer',
+        'system': 'PLATFORMER',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.6/10 IGN',
+        'review_quote': 'The complete locked-on experience: Angel Island, elemental shields, and Hyper Sonic transformations.',
+        'icon': '💎',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Sonic & Knuckles + Sonic The Hedgehog 3 (USA).md',
+        'desc': 'Explore Angel Island with Sonic, Tails, and Knuckles in the definitive 16-bit lock-on adventure.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-aladdin',
+        'match_keys': ["disney's aladdin", 'aladdin (usa)', 'aladdin'],
+        'title': "Disney's Aladdin",
+        'sub': 'Genesis Rank #8 • Hand-Drawn Animation Platformer',
+        'system': 'PLATFORMER',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 EGM Game of the Year',
+        'review_quote': 'Virgin Games partnered directly with Walt Disney animators for revolutionary 16-bit cel-shaded animation.',
+        'icon': '🧞',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': "roms/genesis/Disney's Aladdin (USA).md",
+        'desc': 'Slash scimitars and toss apples through the streets of Agrabah and the Cave of Wonders.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-comix-zone',
+        'match_keys': ['comix zone', 'comix-zone'],
+        'title': 'Comix Zone',
+        'sub': "Genesis Rank #9 • Comic Book Beat-'Em-Up",
+        'system': 'ACTION',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 Game Players',
+        'review_quote': 'Pioneered living comic book gameplay: tear through panels, speak in dialogue balloons, and sketch superhero rat Roadkill.',
+        'icon': '📖',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Comix Zone (USA).md',
+        'desc': 'Sketch Turner is trapped inside his own post-apocalyptic comic book by villain Mortus.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    },
+    {
+        'id': 'genesis-golden-axe',
+        'match_keys': ['golden axe', 'golden-axe'],
+        'title': 'Golden Axe',
+        'sub': 'Genesis Rank #10 • High Fantasy Hack-and-Slash',
+        'system': 'ACTION',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.2/10 Computer and Video Games',
+        'review_quote': 'The quintessential arcade hack-and-slash: ride bizarrians, cast screen-clearing elemental magic, and defeat Death Adder.',
+        'icon': '🪓',
+        'color': '#38bdf8',
+        'glow': '#0c4a6e',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0c4a6e 0%, #06080e 70%)',
+        'default_rom': 'roms/genesis/Golden Axe (World) (Rev A).md',
+        'desc': 'Ax Battler, Tyris Flare, and Gilius Thunderhead avenge their slain families in the kingdom of Yuria.',
+        'console': 'genesis',
+        'core': 'segaMD',
+        'genesis': True
+    }
+]
+
+TOP_MASTERSYSTEM_CLASSICS = [
+    {
+        'id': 'mastersystem-phantasy-star',
+        'match_keys': ['phantasy star (usa', 'phantasy star'],
+        'title': 'Phantasy Star',
+        'sub': 'Master System Rank #1 • First-Person 3D RPG',
+        'system': 'RPG',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 IGN Retrospective',
+        'review_quote': 'Ground-breaking 8-bit technical marvel: smooth 3D dungeon scrolling and strong female protagonist Alis Landale.',
+        'icon': '✨',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Phantasy Star (USA, Europe) (v1.3).sms',
+        'desc': 'Alis Landale leads a rebellion against tyrant King Lassic across three planets with smooth 3D dungeon navigation.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-alex-kidd-miracle-world',
+        'match_keys': ['alex kidd in miracle world', 'alex kidd'],
+        'title': 'Alex Kidd in Miracle World',
+        'sub': 'Master System Rank #2 • Sega Mascot Classic',
+        'system': 'PLATFORMER',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.2/10 Mean Machines',
+        'review_quote': "Sega's original icon: vehicles, rock-paper-scissors boss showdowns, and colorful 8-bit platforming.",
+        'icon': '🍙',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Alex Kidd in Miracle World (USA, Europe) (v1.1).sms',
+        'desc': 'Alex Kidd punches blocks, rides the Sukako motorcycle, and battles the Janken henchmen to save Radaxian.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-wonder-boy-iii',
+        'match_keys': ['wonder boy iii', "dragon's trap", 'wonder boy 3'],
+        'title': "Wonder Boy III: The Dragon's Trap",
+        'sub': 'Master System Rank #3 • Metroidvania Action Adventure',
+        'system': 'ADVENTURE',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 GamePro',
+        'review_quote': 'Ahead of its time: shapeshifting into Lizard-Man, Mouse-Man, and Piranha-Man in an interconnected world.',
+        'icon': '🦎',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': "roms/mastersystem/Wonder Boy III - The Dragon's Trap (USA, Europe).sms",
+        'desc': 'Cursed into half-animal forms by the Mecha Dragon, explore Monster Land to retrieve the Salamander Cross.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-sonic-the-hedgehog',
+        'match_keys': ['sonic the hedgehog (usa, europe).sms', 'sonic the hedgehog (8-bit)'],
+        'title': 'Sonic the Hedgehog (8-bit)',
+        'sub': 'Master System Rank #4 • Unique 8-Bit Speed',
+        'system': 'PLATFORMER',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 Mean Machines',
+        'review_quote': 'Not a port, but a completely unique 8-bit Sonic masterpiece developed by Ancient and Yuzo Koshiro.',
+        'icon': '🦔',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Sonic The Hedgehog (USA, Europe).sms',
+        'desc': 'Speed through exclusive zones like Bridge Zone and Jungle Zone tailored specifically for 8-bit hardware.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-shinobi',
+        'match_keys': ['shinobi (usa', 'shinobi'],
+        'title': 'Shinobi',
+        'sub': 'Master System Rank #5 • Arcade Ninja Action',
+        'system': 'ACTION',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.8/10 The Games Machine',
+        'review_quote': 'One of the most faithful 8-bit arcade conversions with health meters and secret ninja magic.',
+        'icon': '🥷',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Shinobi (USA, Europe).sms',
+        'desc': 'Rescue hostage children from the Ring of Five terror syndicate wielding shurikens and Ninjutsu magic.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-master-of-darkness',
+        'match_keys': ['master of darkness', 'vampire: master of darkness'],
+        'title': 'Master of Darkness',
+        'sub': 'Master System Rank #6 • Victorian Gothic Horror',
+        'system': 'ACTION',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.9/10 Sega Pro',
+        'review_quote': "Sega's answer to Castlevania: atmospheric Jack the Ripper-era London, cane weapons, and eerie music.",
+        'icon': '🧛',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Master of Darkness (Europe).sms',
+        'desc': 'Psychologist Dr. Ferdinand Social investigates occult murders across Victorian London to defeat Dracula.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-castle-of-illusion',
+        'match_keys': ['castle of illusion', 'castle-of-illusion'],
+        'title': 'Castle of Illusion Starring Mickey Mouse',
+        'sub': 'Master System Rank #7 • Disney Fairy Tale Platformer',
+        'system': 'PLATFORMER',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.3/10 Mean Machines',
+        'review_quote': 'Flawless controls, inventive bounce mechanics, and gorgeous 8-bit Master System color palette.',
+        'icon': '🏰',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Castle of Illusion Starring Mickey Mouse (USA, Europe).sms',
+        'desc': 'Bounce on apples and explore toy-filled castles to collect the seven Rainbow Gems and rescue Minnie.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-golden-axe',
+        'match_keys': ['golden axe (usa', 'golden axe'],
+        'title': 'Golden Axe (8-bit)',
+        'sub': 'Master System Rank #8 • 8-Bit Fantasy Brawler',
+        'system': 'ACTION',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.7/10 CVG',
+        'review_quote': 'Impressive 8-bit rendition with large character sprites, potion-based magic, and rideable cockatrices.',
+        'icon': '🪓',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Golden Axe (USA, Europe).sms',
+        'desc': "Traverse the Turtle Village and the Fiend's Path to reclaim the Golden Axe from Death Adder.",
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-r-type',
+        'match_keys': ['r-type (world)', 'r-type', 'rtype'],
+        'title': 'R-Type',
+        'sub': 'Master System Rank #9 • Benchmark Sci-Fi Shmup',
+        'system': 'SHOOTER',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.4/10 Mean Machines',
+        'review_quote': 'A technical tour de force on Master System: gigantic Bydo alien bosses and the invincible Force pod.',
+        'icon': '🛸',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/R-Type (World).sms',
+        'desc': 'Pilot the R-9 Arrowhead through biomechanical horrors to obliterate the Bydo Empire.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    },
+    {
+        'id': 'mastersystem-fantasy-zone',
+        'match_keys': ['fantasy zone (world', 'fantasy zone'],
+        'title': 'Fantasy Zone',
+        'sub': "Master System Rank #10 • Cute-'Em-Up Free-Roaming Shmup",
+        'system': 'SHOOTER',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.1/10 Sega Power',
+        'review_quote': 'Pastel colors, whimsical winged ship Opa-Opa, and in-game shop balloon upgrades.',
+        'icon': '🐣',
+        'color': '#38bdf8',
+        'glow': '#0369a1',
+        'gradient': 'radial-gradient(circle at 75% 25%, #0369a1 0%, #06080e 70%)',
+        'default_rom': 'roms/mastersystem/Fantasy Zone (World) (v1.2).sms',
+        'desc': 'Fly freely left and right across planetary bases with sentient spaceship Opa-Opa to defeat the Menon planet.',
+        'console': 'mastersystem',
+        'core': 'segaMS',
+        'mastersystem': True
+    }
+]
+
+TOP_GAMEGEAR_CLASSICS = [
+    {
+        'id': 'gamegear-sonic-triple-trouble',
+        'match_keys': ['triple trouble', 'sonic the hedgehog - triple trouble'],
+        'title': 'Sonic the Hedgehog: Triple Trouble',
+        'sub': 'Game Gear Rank #1 • 8-Bit Portable Sonic Benchmark',
+        'system': 'PLATFORMER',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 GamePro',
+        'review_quote': 'The best Sonic game on portable hardware: introducing Nack the Weasel, 3D special stages, and snowboarding.',
+        'icon': '🦔',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Sonic The Hedgehog - Triple Trouble (USA, Europe).gg',
+        'desc': 'Race as Sonic or Tails against Dr. Robotnik, Knuckles, and bounty hunter Fang the Sniper for the Chaos Emeralds.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-shining-force-hajya',
+        'match_keys': ['sword of hajya', 'shining force ii - the sword of hajya', 'shining force gaiden'],
+        'title': 'Shining Force: The Sword of Hajya',
+        'sub': 'Game Gear Rank #2 • Tactical Strategy RPG',
+        'system': 'RPG',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.2/10 EGM',
+        'review_quote': 'Full-scale tactical strategy RPG on handheld with grid battles, class promotions, and cinematic attacks.',
+        'icon': '⚔️',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Shining Force II - The Sword of Hajya (USA).gg',
+        'desc': "Lead the Cypress army against King Nick's forces in deep grid-based turn-based tactical combat.",
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-defenders-of-oasis',
+        'match_keys': ['defenders of oasis', 'defenders-of-oasis'],
+        'title': 'Defenders of Oasis',
+        'sub': 'Game Gear Rank #3 • Arabian Nights RPG',
+        'system': 'RPG',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.8/10 Game Players',
+        'review_quote': 'Original Arabian Nights fantasy RPG with lush color palette and genie summoning mechanics.',
+        'icon': '🕌',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Defenders of Oasis (USA, Europe).gg',
+        'desc': 'The Prince of Shadam recruits a genie, a thief, and a sailor to save his kingdom from the dark wizard Ahriman.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-columns',
+        'match_keys': ['columns (usa', 'columns'],
+        'title': 'Columns',
+        'sub': 'Game Gear Rank #4 • Addictive Gem-Matching Puzzle',
+        'system': 'PUZZLE',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.1/10 CVG',
+        'review_quote': "Sega's iconic gem puzzle classic: vibrant color display made it the definitive Game Gear launch title.",
+        'icon': '💎',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Columns (USA, Europe) (v1.1).gg',
+        'desc': 'Match three or more gleaming jewels horizontally, vertically, or diagonally in endless puzzle bliss.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-shinobi-ii',
+        'match_keys': ['shinobi ii', 'silent objective', 'shinobi 2'],
+        'title': 'Shinobi II: The Silent Objective',
+        'sub': 'Game Gear Rank #5 • Colored Ninja Action',
+        'system': 'ACTION',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.7/10 Mean Machines',
+        'review_quote': 'Innovative multi-ninja system: swap between five colored ninjas with unique weapons and ninjutsu abilities.',
+        'icon': '🥷',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Shinobi II - The Silent Objective (USA, Europe).gg',
+        'desc': 'Rescue four captured ninja allies and harness their elemental ninjutsu to conquer the Cyber Shinobi syndicate.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-mega-man',
+        'match_keys': ['mega man (usa).gg', 'mega man (game gear)'],
+        'title': 'Mega Man (Game Gear)',
+        'sub': 'Game Gear Rank #6 • Rare Portable Blue Bomber',
+        'system': 'ACTION',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.5/10 GamePro',
+        'review_quote': 'Extremely rare U.S. Gold production combining Robot Masters from Mega Man 4 and 5 in vivid color.',
+        'icon': '🤖',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Mega Man (USA).gg',
+        'desc': 'Defeat Bright Man, Napalm Man, Star Man, and Stone Man in this coveted portable Capcom classic.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-gunstar-heroes',
+        'match_keys': ['gunstar heroes (japan)', 'gunstar heroes'],
+        'title': 'Gunstar Heroes (Game Gear)',
+        'sub': 'Game Gear Rank #7 • M2 Technical Masterpiece',
+        'system': 'ACTION',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 Famitsu',
+        'review_quote': "Programmed by legendary developer M2: squeezed Treasure's explosive run-and-gun combat onto 8-bit silicon.",
+        'icon': '💥',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Gunstar Heroes (Japan).gg',
+        'desc': "Red and Blue Gunstar battle Colonel Red's imperial forces with weapon combinations and acrobatics.",
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-tails-adventure',
+        'match_keys': ['tails adventure', 'tails-adventure'],
+        'title': 'Tails Adventure',
+        'sub': 'Game Gear Rank #8 • Metroidvania Island Adventure',
+        'system': 'ADVENTURE',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.8/10 Sega Saturn Magazine',
+        'review_quote': 'Tails stars in a dedicated Metroidvania with gadgets, remote-control bomb bots, and submarine exploration.',
+        'icon': '🦊',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Tails Adventure (World) (En,Ja).gg',
+        'desc': 'Defend Cocoa Island from the Battle Bird Armada using specialized wrench bombs and flight gadgets.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-road-rash',
+        'match_keys': ['road rash (usa', 'road rash'],
+        'title': 'Road Rash',
+        'sub': 'Game Gear Rank #9 • Combat Motorcycle Racing',
+        'system': 'ARCADE',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.6/10 GamePro',
+        'review_quote': 'Combat racing on the go: club other bikers, dodge police cars, and upgrade your superbikes.',
+        'icon': '🏍️',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Road Rash (USA).gg',
+        'desc': 'Compete in illegal high-speed road races across five US stages armed with clubs and heavy boots.',
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    },
+    {
+        'id': 'gamegear-ristar',
+        'match_keys': ['ristar (world', 'ristar'],
+        'title': 'Ristar',
+        'sub': 'Game Gear Rank #10 • Shooting Star Platformer',
+        'system': 'PLATFORMER',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 8.9/10 GamePro',
+        'review_quote': 'Innovative elastic-arm stretching mechanic and stunning parallax scrolling on handheld.',
+        'icon': '⭐',
+        'color': '#34d399',
+        'glow': '#065f46',
+        'gradient': 'radial-gradient(circle at 75% 25%, #065f46 0%, #06080e 70%)',
+        'default_rom': 'roms/gamegear/Ristar (World).gg',
+        'desc': "Stretch Ristar's elastic arms to headbutt enemies and swing through the Valdi solar system.",
+        'console': 'gamegear',
+        'core': 'segaGG',
+        'gamegear': True
+    }
+]
+
+TOP_GBA_CLASSICS = [
+    {
+        'id': 'gba-zelda-minish-cap',
+        'match_keys': ['minish cap', 'legend of zelda, the - the minish cap', 'zelda minish cap'],
+        'title': 'The Legend of Zelda: The Minish Cap',
+        'sub': 'GBA Rank #1 • Capcom-Developed Zelda Masterpiece',
+        'system': 'ADVENTURE',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.8/10 IGN #1 GBA',
+        'review_quote': 'The best top-down Zelda of the 2000s: shrinking mechanics, Kinstone fusions, and gorgeous pixel animation.',
+        'icon': '🗡️',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Legend of Zelda, The - The Minish Cap (USA).gba',
+        'desc': 'Shrink down to the size of the microscopic Picori with talking cap Ezlo to forge the Four Sword and defeat Vaati.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-pokemon-emerald',
+        'match_keys': ['pokemon - emerald', 'pokemon emerald', 'pokeemerald'],
+        'title': 'Pokémon Emerald Version',
+        'sub': 'GBA Rank #2 • Hoenn Generation III Pinnacle',
+        'system': 'RPG',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 IGN',
+        'review_quote': 'The ultimate Gen 3 experience: Battle Frontier, Rayquaza awakening, and double gym battles.',
+        'icon': '🐲',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Pokemon - Emerald Version (USA, Europe).gba',
+        'desc': 'Tame the legendary conflict between Groudon and Kyogre with Rayquaza and conquer the grueling Battle Frontier.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-metroid-fusion',
+        'match_keys': ['metroid fusion', 'metroid-fusion', 'metroid 4'],
+        'title': 'Metroid Fusion',
+        'sub': 'GBA Rank #3 • Sci-Fi Survival Horror Exploration',
+        'system': 'ADVENTURE',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 GameSpot',
+        'review_quote': 'Tense survival horror on GBA: hunted by the terrifying SA-X parasite mimicking Samus at full power.',
+        'icon': '🧬',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Metroid Fusion (USA, Australia).gba',
+        'desc': 'Infected by the deadly X Parasite, Samus explores the quarantined B.S.L. station while evading the lethal SA-X.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-castlevania-aria-of-sorrow',
+        'match_keys': ['aria of sorrow', 'castlevania - aria of sorrow'],
+        'title': 'Castlevania: Aria of Sorrow',
+        'sub': 'GBA Rank #4 • Tactical Soul Action RPG',
+        'system': 'ACTION',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.3/10 IGN',
+        'review_quote': 'Koji Igarashi finest portable work: absorb over 100 monster souls to harness demonic magic and attacks.',
+        'icon': '🦇',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Castlevania - Aria of Sorrow (USA).gba',
+        'desc': "Soma Cruz awakens in Dracula's castle trapped in a solar eclipse and absorbs monster souls to discover his destiny.",
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-golden-sun',
+        'match_keys': ['golden sun (usa', 'golden sun'],
+        'title': 'Golden Sun',
+        'sub': 'GBA Rank #5 • Camelot Handheld Epic RPG',
+        'system': 'RPG',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.7/10 IGN',
+        'review_quote': 'Pushing GBA hardware to its limits: pseudo-3D summon animations, Psynergy puzzle-solving, and Djinn collection.',
+        'icon': '☀️',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Golden Sun (USA, Europe).gba',
+        'desc': 'Isaac and fellow adepts journey across Weyard to prevent the lighting of the four elemental lighthouses.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-advance-wars',
+        'match_keys': ['advance wars (usa', 'advance wars'],
+        'title': 'Advance Wars',
+        'sub': 'GBA Rank #6 • Turn-Based Tactical Strategy',
+        'system': 'STRATEGY',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.9/10 IGN',
+        'review_quote': 'Flawless turn-based tactical warfare: capturing cities, commanding tanks and bombers, and CO powers.',
+        'icon': '🎖️',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Advance Wars (USA) (Rev 1).gba',
+        'desc': 'Direct Orange Star troops through tactical terrain grids against Blue Moon, Green Earth, and Black Hole.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-mario-and-luigi-superstar-saga',
+        'match_keys': ['superstar saga', 'mario & luigi - superstar saga'],
+        'title': 'Mario & Luigi: Superstar Saga',
+        'sub': 'GBA Rank #7 • Comedic Co-Op RPG',
+        'system': 'RPG',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 Nintendo Power',
+        'review_quote': "Hilarious timing-based combat, Fawful's dialogue, and synchronized brother action across the Beanbean Kingdom.",
+        'icon': '🍄',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Mario & Luigi - Superstar Saga (USA, Australia).gba',
+        'desc': "Mario and Luigi travel to the Beanbean Kingdom to recover Princess Peach's voice from witch Cackletta.",
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-mega-man-zero-3',
+        'match_keys': ['mega man zero 3', 'megaman zero 3'],
+        'title': 'Mega Man Zero 3',
+        'sub': 'GBA Rank #8 • Precision Cyber Action',
+        'system': 'ACTION',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 GameSpy',
+        'review_quote': 'The zenith of Inti Creates action: EX skills, customizable Cyber Elves, and lightning-fast Z-Saber combos.',
+        'icon': '⚡',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Mega Man Zero 3 (USA).gba',
+        'desc': 'Zero fights Dr. Weil and Omega to protect the Neo Arcadia resistance with customized Cyber-Elves.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-fire-emblem',
+        'match_keys': ['fire emblem (usa', 'fire emblem'],
+        'title': 'Fire Emblem',
+        'sub': 'GBA Rank #9 • Permadeath Strategy Masterpiece',
+        'system': 'STRATEGY',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 IGN',
+        'review_quote': "Introduced the West to tactical permadeath: Lyn, Eliwood, and Hector's unforgettable military campaign.",
+        'icon': '🛡️',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Fire Emblem (USA, Australia).gba',
+        'desc': 'Guide tactician Mark through the continent of Elibe fighting alongside Lyn, Eliwood, and Hector.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    },
+    {
+        'id': 'gba-mother-3',
+        'match_keys': ['mother 3', 'mother-3'],
+        'title': 'Mother 3',
+        'sub': 'GBA Rank #10 • Emotional RPG Masterpiece',
+        'system': 'RPG',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 Eurogamer',
+        'review_quote': "Shigesato Itoi's deeply touching tragic masterpiece with musical rhythm-combo battle system.",
+        'icon': '🌻',
+        'color': '#c084fc',
+        'glow': '#581c87',
+        'gradient': 'radial-gradient(circle at 75% 25%, #581c87 0%, #06080e 70%)',
+        'default_rom': 'roms/gba/Mother 3 (Japan) [En by Tomato v1.3].gba',
+        'desc': 'Lucas endures heartbreak and leads the resistance against the Pigmask Army across the Nowhere Islands.',
+        'console': 'gba',
+        'core': 'gba',
+        'gba': True
+    }
+]
+
+TOP_ATARI2600_CLASSICS = [
+    {
+        'id': 'atari2600-pitfall',
+        'match_keys': ['pitfall! (usa', 'pitfall!', 'pitfall'],
+        'title': 'Pitfall!',
+        'sub': 'Atari 2600 Rank #1 • Genesis of Platforming',
+        'system': 'PLATFORMER',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 AllGame',
+        'review_quote': 'David Crane legendary creation: 255 screens of swinging vines, rolling logs, and hungry crocodiles in 4KB of ROM.',
+        'icon': '🐊',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Pitfall! (USA).a26',
+        'desc': 'Guide Pitfall Harry through the jungle to collect 32 treasures in 20 minutes while leaping over scorpions and cobras.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-river-raid',
+        'match_keys': ['river raid (usa', 'river raid'],
+        'title': 'River Raid',
+        'sub': 'Atari 2600 Rank #2 • Carol Shaw Scrolling Masterpiece',
+        'system': 'SHOOTER',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 Electronic Games',
+        'review_quote': 'Designed by pioneer Carol Shaw: procedural algorithm-generated endless river scrolling and fuel management.',
+        'icon': '✈️',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/River Raid (USA).a26',
+        'desc': 'Pilot your B-1 fighter jet down the River of No Return blasting enemy bridges, helicopters, and tankers.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-space-invaders',
+        'match_keys': ['space invaders (usa', 'space invaders'],
+        'title': 'Space Invaders',
+        'sub': 'Atari 2600 Rank #3 • The First System Seller',
+        'system': 'SHOOTER',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.5/10 Arcade History',
+        'review_quote': 'The first home console release to sell over a million copies: quadrupled Atari 2600 console sales.',
+        'icon': '👾',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Space Invaders (USA).a26',
+        'desc': 'Repel 36 descending alien invaders behind four destructible shields across 112 game variations.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-adventure',
+        'match_keys': ['adventure (usa', 'adventure'],
+        'title': 'Adventure',
+        'sub': 'Atari 2600 Rank #4 • Origin of Action-Adventure & Easter Eggs',
+        'system': 'ADVENTURE',
+        'rank': 4,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 10/10 Retro Gamer',
+        'review_quote': 'Warren Robinett created the action-adventure genre: roaming dragons, magnetic bridges, and the first Easter Egg.',
+        'icon': '🗝️',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Adventure (USA).a26',
+        'desc': 'Retrieve the Enchanted Chalice and return it to the Golden Castle while evading Yorgle, Grundle, and Rhindle.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-yars-revenge',
+        'match_keys': ["yars' revenge", 'yars revenge'],
+        'title': "Yars' Revenge",
+        'sub': 'Atari 2600 Rank #5 • Howard Scott Warshaw Classic',
+        'system': 'SHOOTER',
+        'rank': 5,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.3/10 VideoGame',
+        'review_quote': "Atari's best-selling original title: nibble through the Qotile shield, summon the Zorlon Cannon, and dodge the Swirl.",
+        'icon': '🪰',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': "roms/atari2600/Yars' Revenge (USA).a26",
+        'desc': 'Fly insectoid Yar through the neutral zone, nibble through the Qotile shield barrier, and fire the Zorlon Cannon.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-kaboom',
+        'match_keys': ['kaboom! (usa', 'kaboom!', 'kaboom'],
+        'title': 'Kaboom!',
+        'sub': 'Atari 2600 Rank #6 • Paddle Reflex Masterpiece',
+        'system': 'ARCADE',
+        'rank': 6,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.4/10 AllGame',
+        'review_quote': "Larry Kaplan's lightning-fast paddle arcade classic: catch falling bombs dropped by the Mad Bomber.",
+        'icon': '💣',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Kaboom! (USA).a26',
+        'desc': 'Slide your three water buckets back and forth to catch bombs dropped by the Mad Bomber before they detonate.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-asteroids',
+        'match_keys': ['asteroids (usa', 'asteroids'],
+        'title': 'Asteroids',
+        'sub': 'Atari 2600 Rank #7 • Space Inertia Survival',
+        'system': 'SHOOTER',
+        'rank': 7,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 Electronic Games',
+        'review_quote': "Brad Stewart's bank-switched adaptation: blasting asteroids into smaller chunks with hyperspace panic button.",
+        'icon': '☄️',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Asteroids (USA).a26',
+        'desc': 'Thrust and rotate your triangular ship through an asteroid belt blasting space rocks and hunting alien saucers.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-frogger',
+        'match_keys': ['frogger (usa', 'frogger'],
+        'title': 'Frogger',
+        'sub': 'Atari 2600 Rank #8 • Timeless Traffic & River Crosser',
+        'system': 'ARCADE',
+        'rank': 8,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.2/10 Arcade Express',
+        'review_quote': "Starpath's brilliant home conversion: dodge highway traffic and ride floating logs and diving turtles.",
+        'icon': '🐸',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Frogger (USA).a26',
+        'desc': 'Hop across a five-lane highway of speeding vehicles and navigate a treacherous river of alligators to your lily pad.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-demon-attack',
+        'match_keys': ['demon attack (usa', 'demon attack'],
+        'title': 'Demon Attack',
+        'sub': 'Atari 2600 Rank #9 • Imagic Shmup Benchmark',
+        'system': 'SHOOTER',
+        'rank': 9,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.6/10 Electronic Games Magazine',
+        'review_quote': "Rob Fulop's visual spectacle: shimmering multi-colored alien demons that split into two when shot.",
+        'icon': '👹',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Demon Attack (USA).a26',
+        'desc': 'Defend the ice planet Krydos against waves of diving winged demons that split into diving bifurcated attackers.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    },
+    {
+        'id': 'atari2600-centipede',
+        'match_keys': ['centipede (usa', 'centipede'],
+        'title': 'Centipede',
+        'sub': 'Atari 2600 Rank #10 • Donna Bailey Arcade Classic',
+        'system': 'ARCADE',
+        'rank': 10,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.1/10 AllGame',
+        'review_quote': "Faithful port of Donna Bailey and Ed Logg's classic: blast winding centipedes through dense mushroom patches.",
+        'icon': '🐛',
+        'color': '#f59e0b',
+        'glow': '#78350f',
+        'gradient': 'radial-gradient(circle at 75% 25%, #78350f 0%, #06080e 70%)',
+        'default_rom': 'roms/atari2600/Centipede (USA).a26',
+        'desc': 'Maneuver your bug blaster through an enchanted mushroom field shooting descending centipedes, fleas, and spiders.',
+        'console': 'atari2600',
+        'core': 'atari2600',
+        'atari2600': True
+    }
+]
+
+BATOCERA_TOP_CLASSICS = {
+    'snes': TOP_SNES_CLASSICS,
+    'genesis': TOP_GENESIS_CLASSICS,
+    'mastersystem': TOP_MASTERSYSTEM_CLASSICS,
+    'gamegear': TOP_GAMEGEAR_CLASSICS,
+    'gba': TOP_GBA_CLASSICS,
+    'atari2600': TOP_ATARI2600_CLASSICS
+}
+
+
 # Smart metadata dictionary for known / popular games
 KNOWN_GAMES = {
     '1200-in-1': {
@@ -2718,19 +4231,88 @@ KNOWN_GAMES = {
     }
 }
 
+CONSOLE_CONFIGS = {
+    'nes': {'name': 'NES', 'tag': 'nes', 'core': 'nes', 'icon': '🎮', 'color': '#e63946', 'glow': '#6a0e1c', 'exts': ('.nes',)},
+    'gb': {'name': 'Game Boy', 'tag': 'gb', 'core': 'gb', 'icon': '🟩', 'color': '#22c55e', 'glow': '#05543f', 'exts': ('.gb',)},
+    'gbc': {'name': 'Game Boy Color', 'tag': 'gbc', 'core': 'gb', 'icon': '🟩', 'color': '#10b981', 'glow': '#064e3b', 'exts': ('.gbc',)},
+    'snes': {'name': 'Super Nintendo', 'tag': 'snes', 'core': 'snes', 'icon': '🏰', 'color': '#a78bfa', 'glow': '#3b1f75', 'exts': ('.smc', '.sfc')},
+    'genesis': {'name': 'Sega Genesis', 'tag': 'genesis', 'core': 'segaMD', 'icon': '⚡', 'color': '#38bdf8', 'glow': '#0c4a6e', 'exts': ('.md', '.gen', '.bin')},
+    'gba': {'name': 'Game Boy Advance', 'tag': 'gba', 'core': 'gba', 'icon': '🟣', 'color': '#c084fc', 'glow': '#581c87', 'exts': ('.gba',)},
+    'mastersystem': {'name': 'Sega Master System', 'tag': 'mastersystem', 'core': 'segaMS', 'icon': '🎮', 'color': '#38bdf8', 'glow': '#0369a1', 'exts': ('.sms',)},
+    'gamegear': {'name': 'Sega Game Gear', 'tag': 'gamegear', 'core': 'segaGG', 'icon': '📟', 'color': '#34d399', 'glow': '#065f46', 'exts': ('.gg',)},
+    'atari2600': {'name': 'Atari 2600', 'tag': 'atari2600', 'core': 'atari2600', 'icon': '🕹️', 'color': '#f59e0b', 'glow': '#78350f', 'exts': ('.a26', '.bin')},
+    'pce': {'name': 'PC Engine', 'tag': 'pce', 'core': 'pce', 'icon': '🔥', 'color': '#fb923c', 'glow': '#7c2d12', 'exts': ('.pce',)},
+    'ps1': {'name': 'PlayStation', 'tag': 'ps1', 'core': 'psx', 'icon': '💿', 'color': '#60a5fa', 'glow': '#1e3a8a', 'exts': ('.chd', '.pbp', '.iso', '.bin', '.img', '.zip', '.7z')},
+}
+
 # Auto-guessing rules for any new game
 GENRE_RULES = [
     (r'(mario|sonic|platform|jump|donkey|kong|adventure|quest|kirby|yoshi)', 'PLATFORMER', '🏰', '#fbbf24', '#664d03'),
     (r'(contra|ninja|turtles|tmnt|fighter|combat|action|commando|megaman|punch|beat)', 'ACTION', '🎖️', '#ff5376', '#6a0e1c'),
-    (r'(brawler|street|smash|tilt|boxing|mortal|kombat|tekken)', 'FIGHTING', '🥊', '#e63946', '#6a0e1c'),
+    (r'(brawler|street|smash|tilt|boxing|mortal|kombat|tekken|bloody|roar)', 'FIGHTING', '🥊', '#e63946', '#6a0e1c'),
     (r'(invaders|space|shmup|bullet|shooter|blaster|alien|galaxy|star|laser)', 'SHOOTER', '⚡', '#00f0ff', '#004d54'),
     (r'(pacman|pong|brick|breakout|arcade|pinball|frogger|flappy|1200|multi)', 'ARCADE', '🟡', '#ffd166', '#594719'),
     (r'(tetris|dr|virus|puzzle|doctor|match|cleaner|driar|bubble)', 'PUZZLE', '🧩', '#ef476f', '#631c2d'),
     (r'(zelda|metroid|castlevania|rpg|dungeon|maze|wizard|room)', 'ADVENTURE', '🗝️', '#06d6a0', '#05543f'),
 ]
 
+PS1_CURATED_GAMES = {
+    'ps1-bloody-roar-2': {
+        'title': 'Bloody Roar 2',
+        'sub': 'PlayStation Rank #1 • New PS1 Drop',
+        'system': 'FIGHTING',
+        'rank': 1,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.2/10 IGN',
+        'review_quote': 'Ferocious 60 FPS shape-shifting 3D fighter: transform combatants into powered-up Zoanthrope beasts mid-combo.',
+        'icon': '🥊',
+        'color': '#ef4444',
+        'glow': '#7f1d1d',
+        'gradient': 'radial-gradient(circle at 75% 25%, #7f1d1d 0%, #06080e 70%)',
+        'desc': 'Shape-shifting 3D arcade fighter for PlayStation! Transform into powered-up Zoanthrope beasts and unleash brutal 60 FPS combos.'
+    },
+    'ps1-tekken-3': {
+        'title': 'Tekken 3',
+        'sub': 'PlayStation Rank #2 • King of Iron Fist',
+        'system': 'FIGHTING',
+        'rank': 2,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.6/10 GameSpot',
+        'review_quote': 'One of the greatest fighting games ever made: deep sidestep combat, iconic roster, and Tekken Force mode.',
+        'icon': '🥊',
+        'color': '#60a5fa',
+        'glow': '#1e3a8a',
+        'gradient': 'radial-gradient(circle at 75% 25%, #1e3a8a 0%, #06080e 70%)',
+        'desc': 'Legendary 3D fighting masterpiece for PlayStation! Master Jin Kazama, Eddy Gordo, and Paul Phoenix at silky 60 FPS.'
+    },
+    'ps1-wwf-smackdown-2-know-your-role': {
+        'title': 'WWF SmackDown! 2 Know Your Role',
+        'sub': 'PlayStation Rank #3 • Attitude Era Classic',
+        'system': 'ACTION',
+        'rank': 3,
+        'top10': True,
+        'hall_of_fame': True,
+        'review_score': '★ 9.0/10 IGN',
+        'review_quote': 'Fast arcade grappling, Hell in a Cell, Tables Ladders & Chairs, and full Attitude Era Season Mode.',
+        'icon': '💿',
+        'color': '#60a5fa',
+        'glow': '#1e3a8a',
+        'gradient': 'radial-gradient(circle at 75% 25%, #1e3a8a 0%, #06080e 70%)',
+        'desc': 'Iconic PlayStation Attitude Era wrestling classic! Step into Hell in a Cell, Casket, and TLC matches at locked 60 FPS.'
+    },
+}
+
 def clean_game_name(filename):
     """Strip extensions, region tags (USA), (Rev 1), [p1], and clean up spacing."""
+    lower_base = os.path.splitext(filename)[0].lower()
+    if lower_base in ('tekken3', 'tekken-3'):
+        return 'Tekken 3'
+    if lower_base in ('smackdown2', 'smackdown-2'):
+        return 'WWF SmackDown! 2 Know Your Role'
+    if lower_base in ('bloodyroar2', 'bloody-roar-2', 'bloodyroar'):
+        return 'Bloody Roar 2'
     name = os.path.splitext(filename)[0]
     name = re.sub(r'\s*\([^)]*\)', '', name)
     name = re.sub(r'\s*\[[^\]]*\]', '', name)
@@ -2742,8 +4324,67 @@ def generate_game_id(filename):
     clean = clean_game_name(filename).lower()
     return re.sub(r'[^a-z0-9]+', '-', clean).strip('-')
 
-def detect_metadata(filename):
-    """Return complete game metadata dictionary for any file in roms/."""
+def detect_metadata(filename, console_dir=None):
+    """Return complete game metadata dictionary for any file in roms/ or console subfolder."""
+    if console_dir and console_dir in CONSOLE_CONFIGS and console_dir not in ('nes', 'gb', 'gbc'):
+        cfg = CONSOLE_CONFIGS[console_dir]
+        title = clean_game_name(filename)
+        game_id = f"{console_dir}-{generate_game_id(filename)}"
+        lower = filename.lower()
+
+        # Check Top 10 list for this console if available
+        top_list = BATOCERA_TOP_CLASSICS.get(console_dir, [])
+        best_match = None
+        best_len = 0
+        for item in top_list:
+            for k in item.get('match_keys', []):
+                if (k in lower or k in game_id) and len(k) > best_len:
+                    best_match = item
+                    best_len = len(k)
+        if best_match:
+            res = dict(best_match)
+            res['rom'] = f"roms/{console_dir}/{filename}"
+            res['console'] = console_dir
+            res['core'] = cfg['core']
+            res[console_dir] = True
+            return res
+
+        if console_dir == 'ps1' and game_id in PS1_CURATED_GAMES:
+            res = dict(PS1_CURATED_GAMES[game_id])
+            res['id'] = game_id
+            res['rom'] = f"roms/{console_dir}/{filename}"
+            res['console'] = 'ps1'
+            res['core'] = cfg['core']
+            res['ps1'] = True
+            return res
+
+        system = 'ACTION' if console_dir in ('genesis', 'ps1') else ('PLATFORMER' if console_dir == 'snes' else 'ARCADE')
+        icon = cfg['icon']
+        color = cfg['color']
+        glow_color = cfg['glow']
+        for pattern, g_sys, g_icon, g_col, g_glow in GENRE_RULES:
+            if re.search(pattern, lower):
+                system = g_sys
+                icon = g_icon
+                break
+        res = {
+            'id': game_id,
+            'title': title,
+            'sub': f"{cfg['name']} • 60 FPS",
+            'system': system,
+            'rom': f"roms/{console_dir}/{filename}",
+            'icon': icon,
+            'color': color,
+            'gradient': f"radial-gradient(circle at 75% 25%, {glow_color} 0%, #06080e 70%)",
+            'desc': f"Authentic {cfg['name']} cartridge: {title}. Playable instantly at locked 60 FPS.",
+            'console': console_dir,
+            'core': cfg['core'],
+            console_dir: True
+        }
+        if console_dir == 'ps1':
+            res['ps1'] = True
+        return res
+
     game_id = generate_game_id(filename)
     lower_file = filename.lower()
     is_gb = lower_file.endswith(('.gb', '.gbc'))
@@ -2858,6 +4499,35 @@ def scan_roms():
                 entry['rom'] = top_game['default_rom']
             raw_list.append(entry)
 
+    # Multi-console Batocera subfolder scanning
+    matched_batocera_ids = set()
+    for c_dir_name, c_cfg in CONSOLE_CONFIGS.items():
+        if c_dir_name in ('nes', 'gb', 'gbc'):
+            continue
+        c_path = os.path.join(ROMS_DIR, c_dir_name)
+        if os.path.isdir(c_path):
+            try:
+                c_files = sorted([f for f in os.listdir(c_path) if f.lower().endswith(c_cfg['exts']) and not f.startswith('.')])
+                if c_dir_name == 'ps1':
+                    if 'tekken3.chd' in c_files and 'Tekken 3 (USA).chd' in c_files:
+                        c_files.remove('Tekken 3 (USA).chd')
+                    if 'smackdown2.chd' in c_files and 'WWF SmackDown! 2 - Know Your Role (USA).chd' in c_files:
+                        c_files.remove('WWF SmackDown! 2 - Know Your Role (USA).chd')
+                for cf in c_files:
+                    m = detect_metadata(cf, console_dir=c_dir_name)
+                    matched_batocera_ids.add(m['id'])
+                    raw_list.append(m)
+            except OSError:
+                pass
+
+    # For each supported Batocera platform, insert unmatched Top 10 Hall of Fame games
+    for c_key, top_list in BATOCERA_TOP_CLASSICS.items():
+        for top_game in top_list:
+            if top_game['id'] not in matched_batocera_ids:
+                entry = dict(top_game)
+                entry['rom'] = top_game['default_rom']
+                raw_list.append(entry)
+
     # Ensure all games have official cover path assigned and multiplayer tag
     multiplayer_keywords = (
         'contra', 'super-c', 'double-dragon', 'tmnt-2', 'tmnt-ii', 'teenage-mutant-ninja-turtles-ii',
@@ -2874,17 +4544,24 @@ def scan_roms():
         if not is_gb_game and any(kw in gid for kw in multiplayer_keywords):
             g['multiplayer'] = True
 
-    # Sort: Top 20 games (ranks 1 to 20) first, then priority games, then others alphabetically
+    # Sort: Top 20 NES games (ranks 1 to 20) first, then Top 10 Batocera consoles by rank, then others
+    console_priority = {'nes': 0, 'gb': 1, 'gbc': 1, 'snes': 2, 'genesis': 3, 'gba': 4, 'mastersystem': 5, 'gamegear': 6, 'atari2600': 7, 'pce': 8, 'ps1': 9}
     def sort_key(g):
-        if (g.get('top100') or g.get('top50') or g.get('top20')) and g.get('rank'):
+        if (g.get('top100') or g.get('top50') or g.get('top20')) and g.get('rank') and g.get('console') == 'nes':
             return (0, g['rank'])
+        if g.get('top10') and g.get('rank'):
+            c = g.get('console', '')
+            p = console_priority.get(c, 10)
+            return (1, p, g['rank'])
         if g.get('gb') and g.get('review_score'):
-            return (1, g['title'].lower())
+            return (2, g['title'].lower())
         priority_order = ['1200-in-1', 'super-tilt-bro', 'twindragons', 'themadwizard']
         for idx, p in enumerate(priority_order):
             if p in g['id']:
-                return (2, idx)
-        return (3, g['title'].lower())
+                return (3, idx)
+        c = g.get('console', 'nes')
+        p = console_priority.get(c, 10)
+        return (4, p, g['title'].lower())
 
     games = sorted(raw_list, key=sort_key)
 
@@ -2898,11 +4575,21 @@ def scan_roms():
 
 
 def _catalog_mtime():
-    """Newest mtime of roms/."""
+    """Newest mtime of roms/ and any console subdirectories."""
+    newest = 0
     try:
-        return os.stat(ROMS_DIR).st_mtime
+        if os.path.exists(ROMS_DIR):
+            newest = max(newest, os.stat(ROMS_DIR).st_mtime)
+            with os.scandir(ROMS_DIR) as it:
+                for entry in it:
+                    if entry.is_dir():
+                        try:
+                            newest = max(newest, entry.stat().st_mtime)
+                        except OSError:
+                            pass
     except OSError:
-        return 0
+        pass
+    return newest
 
 
 def get_cached_games(force_rescan=False):
@@ -3393,6 +5080,9 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
             return False
         return True
 
+    def do_HEAD(self):
+        self.do_GET()
+
     def end_headers(self):
         # Apply strict OWASP Security Headers on every HTTP response
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -3400,7 +5090,9 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=(), usb=()")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", CSP_HEADER)
+        req_path = urllib.parse.urlparse(self.path).path
+        is_wasm_player = req_path in ("/batocera.html", "/ps1.html") or req_path.startswith("/emulatorjs/")
+        self.send_header("Content-Security-Policy", BATOCERA_CSP_HEADER if is_wasm_player else CSP_HEADER)
         super().end_headers()
 
     def list_directory(self, path):
@@ -3522,7 +5214,15 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
             return candidate
         if lower.startswith("covers/") and lower.endswith(".png"):
             return candidate
-        if lower.startswith("roms/") and lower.endswith((".nes", ".gb", ".gbc")):
+        if lower.startswith("icons/") and lower.endswith(".png"):
+            return candidate
+        if lower.startswith("admin/") and lower.endswith((".html", ".js", ".css")):
+            return candidate
+        if lower.startswith("roms/") and VALID_ROM_PATH_RE.match(rel):
+            return candidate
+        if lower.startswith("emulatorjs/data/") and lower.endswith(EMULATORJS_EXTS):
+            return candidate
+        if rel in [f"bios/{n}" for n in PS1_BIOS_FILES]:
             return candidate
 
         return None
@@ -3577,9 +5277,63 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
             self._send_json(200, games)
             return
 
+        if path == "/api/ps1":
+            bios_found = ""
+            for name in PS1_BIOS_FILES:
+                p = os.path.join(BASE_DIR, "bios", name)
+                if os.path.isfile(p):
+                    bios_found = f"bios/{name}"
+                    break
+            self._send_json(200, {"bios": bios_found})
+            return
+
         if path == "/api/games":
             games = get_cached_games(force_rescan=False)
             self._send_json(200, games, cache_control="public, max-age=30")
+            return
+
+        if path == "/api/analytics":
+            auth_hdr = self.headers.get("Authorization", "")
+            qs = urllib.parse.parse_qs(parsed.query)
+            token_param = qs.get("token", [""])[0]
+            expected_token = get_admin_token()
+            provided_token = ""
+            if auth_hdr.lower().startswith("bearer "):
+                provided_token = auth_hdr[7:].strip()
+            elif token_param:
+                provided_token = token_param.strip()
+
+            if not secrets.compare_digest(provided_token, expected_token):
+                log_security_event("UNAUTHORIZED_ANALYTICS_ACCESS", client_ip)
+                self._send_json(401, {"error": "Unauthorized", "message": "Valid admin token required"})
+                return
+
+            stats = get_analytics_summary()
+            self._send_json(200, stats)
+            return
+
+        if path == "/api/analytics/export":
+            auth_hdr = self.headers.get("Authorization", "")
+            qs = urllib.parse.parse_qs(parsed.query)
+            token_param = qs.get("token", [""])[0]
+            expected_token = get_admin_token()
+            provided_token = ""
+            if auth_hdr.lower().startswith("bearer "):
+                provided_token = auth_hdr[7:].strip()
+            elif token_param:
+                provided_token = token_param.strip()
+
+            if not secrets.compare_digest(provided_token, expected_token):
+                self._send_json(401, {"error": "Unauthorized"})
+                return
+
+            csv_data = export_analytics_csv()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="replayx_analytics.csv"')
+            self.send_header("Content-Length", str(len(csv_data)))
+            self.end_headers()
+            self.wfile.write(csv_data)
             return
 
         safe_target = self._resolve_allowed_static_path(path)
@@ -3599,21 +5353,94 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
             self.send_error(500, "Internal Server Error")
             return
         try:
-            self.send_response(200)
+            range_header = self.headers.get("Range")
+            start = 0
+            end = size - 1
+            is_range = False
+
+            if range_header and range_header.startswith("bytes="):
+                try:
+                    ranges = range_header[6:].split(",")[0].strip()
+                    if "-" in ranges:
+                        r_start, r_end = ranges.split("-", 1)
+                        if r_start and r_end:
+                            start = int(r_start)
+                            end = int(r_end)
+                        elif r_start:
+                            start = int(r_start)
+                            end = size - 1
+                        elif r_end:
+                            suffix = int(r_end)
+                            start = max(0, size - suffix)
+                            end = size - 1
+                        if 0 <= start <= end < size:
+                            is_range = True
+                except Exception:
+                    is_range = False
+
+            if is_range:
+                self.send_response(206, "Partial Content")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                content_length = end - start + 1
+            else:
+                self.send_response(200)
+                content_length = size
+
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(size))
-            if path.startswith(("/covers/", "/roms/", "/js/emulator/", "/emulatorjs/", "/bios/")):
+            self.send_header("Content-Length", str(content_length))
+            self.send_header("Accept-Ranges", "bytes")
+            if path.startswith(("/covers/", "/roms/", "/bios/")) or (path.startswith("/emulatorjs/") and path.endswith((".wasm", ".data"))):
                 self.send_header("Cache-Control", "public, max-age=86400")
             else:
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", "no-cache, must-revalidate")
             self.end_headers()
             if self.command != "HEAD":
-                self.connection.settimeout(120.0)
-                shutil.copyfileobj(fp, self.wfile, 1024 * 1024)
+                self.connection.settimeout(600.0)
+                fp.seek(start)
+                bytes_to_send = content_length
+                chunk_size = 1024 * 1024
+                while bytes_to_send > 0:
+                    to_read = min(chunk_size, bytes_to_send)
+                    chunk = fp.read(to_read)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    bytes_to_send -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
         finally:
             fp.close()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        client_ip = self._get_client_ip()
+
+        if path == "/api/event":
+            if not RATE_LIMITER.allow(f"api_event:{client_ip}", 60, 60):
+                self._send_json(429, {"success": False, "error": "Rate limit exceeded"})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length", 0))
+                if content_len > 8192:
+                    self._send_json(413, {"success": False, "error": "Payload too large"})
+                    return
+                body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+                data = json.loads(body) if body else {}
+                evt = str(data.get("event", "page_view"))
+                gid = str(data.get("game_id", ""))
+                console = str(data.get("console", ""))
+                duration = int(data.get("duration", 0))
+                ua = self.headers.get("User-Agent", "")
+                log_analytics_event(evt, gid, console, client_ip, ua, duration)
+                if evt == "client_error":
+                    log_security_event("CLIENT_ERROR", client_ip, f"{gid}:{data.get('message', '')[:100]}")
+                self._send_json(200, {"success": True})
+            except Exception:
+                self._send_json(400, {"success": False, "error": "Bad request"})
+            return
+
+        self.send_error(404, "Not Found")
 
     def log_message(self, format, *args):
         pass

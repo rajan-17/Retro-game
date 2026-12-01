@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Batocera Universal Player • Nexus Retro Arcade</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E%F0%9F%95%B9%EF%B8%8F%3C/text%3E%3C/svg%3E">
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body {
+            width: 100%;
+            height: 100%;
+            height: 100dvh;
+            margin: 0;
+            background: #06080e;
+            color: #e2e8f0;
+            font-family: ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        #game {
+            width: 100%;
+            height: 100%;
+            flex: 1;
+            position: relative;
+        }
+        .batocera-notice {
+            position: absolute;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            text-align: center;
+            background: rgba(6, 8, 14, 0.95);
+            z-index: 50;
+        }
+        .batocera-notice.show { display: flex; }
+        .batocera-notice-box {
+            max-width: 540px;
+            border: 2px solid #00f0ff;
+            background: #0f1220;
+            padding: 28px;
+            box-shadow: 6px 6px 0 #035b66, 0 0 25px rgba(0, 240, 255, 0.2);
+            border-radius: 4px;
+        }
+        .batocera-notice-box h1 {
+            font-size: 18px;
+            color: #00f0ff;
+            margin: 0 0 12px;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+        }
+        .batocera-notice-box p {
+            font-size: 14px;
+            line-height: 1.6;
+            margin: 10px 0;
+            color: #cbd5e1;
+        }
+        .batocera-notice-box code {
+            color: #ffe600;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 2px 6px;
+            border-radius: 3px;
+            word-break: break-all;
+            font-size: 13px;
+        }
+        .batocera-bios-hint {
+            position: absolute;
+            left: 10px;
+            bottom: 10px;
+            font-size: 11px;
+            color: #94a3b8;
+            background: rgba(6, 8, 14, 0.85);
+            padding: 5px 10px;
+            border: 1px solid #1e293b;
+            display: none;
+            z-index: 5;
+            pointer-events: none;
+            border-radius: 3px;
+        }
+        .batocera-bios-hint.show { display: block; }
+        .top-arcade-bar {
+            height: 38px;
+            background: #0a0a14;
+            border-bottom: 1px solid #1e293b;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 16px;
+            font-size: 12px;
+            color: #94a3b8;
+            z-index: 10;
+        }
+        .top-arcade-bar a {
+            color: #00f0ff;
+            text-decoration: none;
+            font-weight: bold;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .top-arcade-bar a:hover {
+            color: #ffe600;
+        }
+        .system-pill {
+            padding: 3px 8px;
+            border-radius: 12px;
+            background: rgba(0, 240, 255, 0.15);
+            color: #00f0ff;
+            font-size: 10px;
+            font-weight: bold;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+        }
+    </style>
+</head>
+<body>
+    <header class="top-arcade-bar">
+        <a href="index.html">⬅ BACK TO ARCADE</a>
+        <span id="headerTitle">BATOCERA MULTI-SYSTEM</span>
+        <div style="display: flex; align-items: center; gap: 8px;">
+            <a href="#" id="toggleVideoMode" style="font-size: 10px; color: #94a3b8; text-decoration: none; padding: 2px 6px; border: 1px solid #334155; border-radius: 4px;" title="Switch video backend if black screen occurs">📺 SAFE VIDEO</a>
+            <span class="system-pill" id="headerSystem">60 FPS</span>
+        </div>
+    </header>
+    <div id="game"></div>
+    <div class="batocera-notice" id="batoceraNotice">
+        <div class="batocera-notice-box">
+            <h1 id="batoceraNoticeTitle">CARTRIDGE NOT FOUND</h1>
+            <div id="batoceraNoticeBody"></div>
+        </div>
+    </div>
+    <div class="batocera-bios-hint" id="batoceraBiosHint">Using built-in HLE BIOS. Add scph5501.bin to bios/ for authentic boot.</div>
+    <script src="js/batocera.js"></script>
+</body>
+</html>

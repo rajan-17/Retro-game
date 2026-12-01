@@ -20,3 +20,16 @@ temp_test*.html
 # Note: To push Code Only without ROM/box-art binaries, uncomment below:
 # roms/
 # covers/
+
+# Security secrets, analytics database & runtime state (NEVER commit)
+admin_token.txt
+analytics.db
+analytics.db-*
+*.db
+*.sqlite*
+
+# Keep oversized >100MB PS1 disc images and proprietary BIOS local
+roms/ps1/*
+!roms/ps1/.gitkeep
+bios/*
+!bios/.gitkeep
