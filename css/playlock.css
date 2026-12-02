@@ -1,0 +1,86 @@
+/* Shared in-game lock / toast / fullscreen styles (player.html + batocera.html) */
+.nexus-lock-btn,
+.nexus-fs-btn {
+    display: none;
+}
+
+/* LOCK only matters on touch screens; fullscreen button shows when the page runs standalone. */
+@media (pointer: coarse) {
+    .nexus-lock-btn { display: inline-flex; align-items: center; justify-content: center; }
+}
+.nexus-fs-btn { display: inline-flex; align-items: center; justify-content: center; }
+
+.nexus-unlock-pill {
+    display: none;
+    position: fixed;
+    top: max(10px, env(safe-area-inset-top));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9000;
+    overflow: hidden;
+    padding: 0;
+    border: 1px solid rgba(255, 230, 0, 0.55);
+    border-radius: 999px;
+    background: rgba(8, 10, 20, 0.72);
+    color: #ffe600;
+    font: 700 11px/1 ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace;
+    letter-spacing: 1px;
+    cursor: pointer;
+    opacity: 0.55;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: opacity 0.2s ease;
+}
+.nexus-unlock-text {
+    position: relative;
+    display: block;
+    padding: 9px 16px;
+    white-space: nowrap;
+}
+.nexus-unlock-fill {
+    position: absolute;
+    inset: 0;
+    width: 0;
+    background: rgba(255, 230, 0, 0.35);
+}
+.nexus-unlock-pill.holding { opacity: 1; }
+.nexus-unlock-pill.holding .nexus-unlock-fill {
+    width: 100%;
+    transition: width 0.7s linear;
+}
+html.is-locked .nexus-unlock-pill { display: block; }
+
+html.is-locked,
+html.is-locked body {
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
+.nexus-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(24px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px);
+    z-index: 9100;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: rgba(8, 10, 20, 0.9);
+    border: 1px solid rgba(0, 240, 255, 0.5);
+    color: #e2e8f0;
+    font: 600 12px/1.2 ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace;
+    letter-spacing: 0.5px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+    white-space: nowrap;
+}
+.nexus-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+}

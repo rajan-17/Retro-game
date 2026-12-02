@@ -172,6 +172,14 @@
                 </div>
 
                 <!-- Category Filters -->
+                <section id="recentShelf" class="recent-shelf" hidden aria-label="Continue playing">
+                    <div class="recent-head">
+                        <span class="recent-heading">▶ CONTINUE PLAYING</span>
+                        <button id="btnClearRecent" class="recent-clear" type="button">CLEAR</button>
+                    </div>
+                    <div id="recentRow" class="recent-row"></div>
+                </section>
+
                 <div class="nexus-catalog-bar">
                     <div class="nexus-filter-group">
                         <button class="nexus-filter-pill active" data-filter="all">All Games</button>
@@ -248,21 +256,13 @@
     <!-- Cinema Viewport Modal -->
     <div id="nexusCinemaModal" class="nexus-cinema-modal">
         <div class="nexus-cinema-bar">
-            <div class="cinema-title-badge">
-                <button id="btnCloseCinema" class="nexus-btn-secondary" style="padding: 6px 14px; font-size: 8px;">
-                    ← BACK
-                </button>
-                <span id="cinemaGameTitle" style="margin-left: 8px;">GAME TITLE</span>
-            </div>
-            <div>
-                <button id="btnFullscreenCinema" class="nexus-btn-secondary" style="padding: 6px 14px; font-size: 8px;">
-                    ⛶ FULLSCREEN
-                </button>
-            </div>
+            <button id="btnCloseCinema" class="cinema-btn" type="button" title="Back to arcade (Esc)">‹ <span class="lbl">BACK</span></button>
+            <span id="cinemaGameTitle" class="cinema-title">GAME TITLE</span>
+            <button id="btnFullscreenCinema" class="cinema-btn cinema-btn-accent" type="button" title="Fullscreen (F)" aria-pressed="false">⛶ <span class="lbl">FULLSCREEN</span></button>
         </div>
         <div class="nexus-cinema-viewport">
-            <button id="btnExitFullscreenFloat" class="cinema-exit-float" title="Exit Fullscreen">✕ EXIT</button>
-            <iframe id="nexusCinemaFrame" src="about:blank" allow="autoplay; fullscreen; gamepad" allowfullscreen></iframe>
+            <button id="btnExitFullscreenFloat" class="cinema-exit-float" type="button" title="Exit fullscreen">✕ EXIT FULLSCREEN</button>
+            <iframe id="nexusCinemaFrame" src="about:blank" allow="autoplay; fullscreen; gamepad; screen-wake-lock" allowfullscreen></iframe>
         </div>
     </div>
 
