@@ -5070,6 +5070,7 @@
         updateCategoryPills();
         updateArcadeTicker();
         updateArcadeStats();
+        renderRecentShelf();
     }
 
     function updateCategoryPills() {
@@ -5199,50 +5200,114 @@
     // ========================================================
     // 9. Launch Game in Cinema Viewport (Mobile + Desktop Fullscreen)
     // ========================================================
+    const isTouchDevice = window.matchMedia('(pointer: coarse)').matches;
+    const isIOS = /iP(hone|od|ad)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isStandaloneApp = window.matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || navigator.standalone === true;
+    const canNativeFullscreen = !!(cinemaModal && (cinemaModal.requestFullscreen || cinemaModal.webkitRequestFullscreen));
+    let cinemaHistoryPushed = false;
+    let cinemaLocked = false;
+    let exitHintTimer = null;
+
+    // Small toast for arcade-level hints.
+    let arcadeToastEl = null;
+    let arcadeToastTimer = null;
+    function showArcadeToast(text, ms = 2600) {
+        if (!arcadeToastEl) {
+            arcadeToastEl = createEl('div', 'nexus-toast');
+            document.body.appendChild(arcadeToastEl);
+        }
+        arcadeToastEl.textContent = text;
+        arcadeToastEl.classList.add('show');
+        clearTimeout(arcadeToastTimer);
+        arcadeToastTimer = setTimeout(() => arcadeToastEl.classList.remove('show'), ms);
+    }
+
+    // Navigate the game frame WITHOUT adding a browser-history entry, so the phone's
+    // Back button closes the game instead of stepping the frame backwards.
+    function setFrameUrl(url) {
+        if (!cinemaFrame) return;
+        try { cinemaFrame.contentWindow.location.replace(url); } catch (_) { cinemaFrame.src = url; }
+    }
+
+    function openCinema(titleText, frameUrl) {
+        if (cinemaTitle) cinemaTitle.textContent = titleText;
+        setFrameUrl(frameUrl);
+        if (cinemaModal) {
+            cinemaModal.classList.remove('is-fullscreen', 'is-locked');
+            cinemaModal.classList.add('open');
+        }
+        cinemaLocked = false;
+        document.documentElement.classList.add('cinema-open');
+        if (!cinemaHistoryPushed) {
+            try { history.pushState({ nexusCinema: true }, ''); cinemaHistoryPushed = true; } catch (_) {}
+        }
+        // Phones & tablets go straight to real fullscreen (this tap is the required user gesture).
+        if (isTouchDevice && !isStandaloneApp) setCinemaFullscreen(true);
+    }
+
     function launchGame(game) {
         if (!game || !isSafeRomPath(game.rom)) return;
         audio.playLaunch();
+        rememberRecent(game);
+        const titleParam = `title=${encodeURIComponent(game.title)}`;
+        const url = isBatoceraGame(game)
+            ? `batocera.html?console=${encodeURIComponent(game.console)}&rom=${encodeURIComponent(game.rom)}&${titleParam}`
+            : `player.html?rom=${encodeURIComponent(game.rom)}&${titleParam}`;
+        openCinema(`${game.title}`, url);
+    }
 
-        if (cinemaTitle) cinemaTitle.textContent = `${game.title} [${game.system || '60 FPS'}]`;
+    function nativeFullscreenElement() {
+        return document.fullscreenElement || document.webkitFullscreenElement || null;
+    }
 
-        if (cinemaFrame) {
-            const titleParam = `title=${encodeURIComponent(game.title)}`;
-            if (isBatoceraGame(game)) {
-                cinemaFrame.src = `batocera.html?console=${encodeURIComponent(game.console)}&rom=${encodeURIComponent(game.rom)}&${titleParam}`;
-            } else {
-                cinemaFrame.src = `player.html?rom=${encodeURIComponent(game.rom)}&${titleParam}`;
-            }
-        }
-
-        if (cinemaModal) {
-            cinemaModal.classList.remove('is-fullscreen');
-            cinemaModal.classList.add('open');
-        }
+    function flashExitHint() {
+        if (!cinemaModal) return;
+        cinemaModal.classList.add('show-exit');
+        clearTimeout(exitHintTimer);
+        exitHintTimer = setTimeout(() => cinemaModal.classList.remove('show-exit'), 3500);
     }
 
     function setCinemaFullscreen(enable) {
         if (!cinemaModal) return;
         cinemaModal.classList.toggle('is-fullscreen', enable);
+        if (btnFullscreenCinema) btnFullscreenCinema.setAttribute('aria-pressed', String(enable));
         if (enable) {
-            const target = cinemaModal;
-            if (target.requestFullscreen) target.requestFullscreen().catch(() => {});
-            else if (target.webkitRequestFullscreen) target.webkitRequestFullscreen();
-        } else {
-            if (document.fullscreenElement && document.exitFullscreen) {
-                document.exitFullscreen().catch(() => {});
-            } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
-                document.webkitExitFullscreen();
-            }
+            flashExitHint();
+            let request = null;
+            try {
+                if (cinemaModal.requestFullscreen) request = cinemaModal.requestFullscreen({ navigationUI: 'hide' });
+                else if (cinemaModal.webkitRequestFullscreen) cinemaModal.webkitRequestFullscreen();
+            } catch (_) {}
+            const fallbackTip = () => {
+                if (isIOS && !isStandaloneApp && !sessionStorage.getItem('nexus-fs-tip')) {
+                    try { sessionStorage.setItem('nexus-fs-tip', '1'); } catch (_) {}
+                    showArcadeToast('Tip: Share ⬆ → "Add to Home Screen" plays in true fullscreen', 5000);
+                }
+            };
+            if (request && request.catch) request.catch(fallbackTip);
+            if (!canNativeFullscreen) fallbackTip();
+        } else if (nativeFullscreenElement()) {
+            try {
+                const exit = document.exitFullscreen || document.webkitExitFullscreen;
+                const r = exit && exit.call(document);
+                if (r && r.catch) r.catch(() => {});
+            } catch (_) {}
         }
     }
 
-    function closeCinema() {
+    function closeCinema(fromHistory = false) {
         setCinemaFullscreen(false);
-        if (cinemaModal) cinemaModal.classList.remove('open');
-        if (cinemaFrame) cinemaFrame.src = 'about:blank';
+        cinemaLocked = false;
+        if (cinemaModal) cinemaModal.classList.remove('open', 'is-locked', 'show-exit');
+        document.documentElement.classList.remove('cinema-open');
+        setFrameUrl('about:blank');
+        if (!fromHistory && cinemaHistoryPushed) {
+            cinemaHistoryPushed = false;
+            try { history.back(); } catch (_) {}
+        }
     }
 
-    if (btnCloseCinema) btnCloseCinema.addEventListener('click', closeCinema);
+    if (btnCloseCinema) btnCloseCinema.addEventListener('click', () => closeCinema());
     if (btnFullscreenCinema) {
         btnFullscreenCinema.addEventListener('click', () => {
             const next = !(cinemaModal && cinemaModal.classList.contains('is-fullscreen'));
@@ -5253,11 +5318,103 @@
     if (btnExitFullscreenFloat) {
         btnExitFullscreenFloat.addEventListener('click', () => setCinemaFullscreen(false));
     }
-    document.addEventListener('fullscreenchange', () => {
-        if (!document.fullscreenElement && cinemaModal && cinemaModal.classList.contains('is-fullscreen')) {
-            // Keep CSS theater fullscreen until user taps Exit if native exited, or sync cleanly
+    // Keep our state in sync when the browser leaves fullscreen (Esc, swipe, back gesture).
+    const syncFullscreen = () => {
+        if (!nativeFullscreenElement() && cinemaModal && cinemaModal.classList.contains('is-fullscreen')) {
+            cinemaModal.classList.remove('is-fullscreen');
+            if (btnFullscreenCinema) btnFullscreenCinema.setAttribute('aria-pressed', 'false');
+        }
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+
+    // Phone Back button / back swipe closes the game (or is ignored while the screen is locked).
+    window.addEventListener('popstate', () => {
+        if (!cinemaHistoryPushed) return;
+        cinemaHistoryPushed = false;
+        if (cinemaLocked) {
+            try { history.pushState({ nexusCinema: true }, ''); cinemaHistoryPushed = true; } catch (_) {}
+            showArcadeToast('🔒 Locked — press and hold the lock pill to unlock');
+            return;
+        }
+        closeCinema(true);
+    });
+
+    // Messages from the game frame (player.html / batocera.html via js/playlock.js).
+    window.addEventListener('message', (e) => {
+        if (e.origin !== window.location.origin || !e.data || !cinemaModal || !cinemaModal.classList.contains('open')) return;
+        if (cinemaFrame && e.source !== cinemaFrame.contentWindow) return;
+        if (e.data.type === 'nexus-lock') {
+            cinemaLocked = !!e.data.locked;
+            cinemaModal.classList.toggle('is-locked', cinemaLocked);
+        } else if (e.data.type === 'nexus-close') {
+            closeCinema();
+        } else if (e.data.type === 'nexus-fullscreen') {
+            setCinemaFullscreen(!cinemaModal.classList.contains('is-fullscreen'));
         }
     });
+    if (cinemaModal) {
+        cinemaModal.addEventListener('pointermove', () => {
+            if (cinemaModal.classList.contains('is-fullscreen') && !cinemaLocked) flashExitHint();
+        }, { passive: true });
+    }
+
+    // ========================================================
+    // 9b. Continue Playing shelf (last games, stored on this device)
+    // ========================================================
+    const RECENT_KEY = 'nexus-recent-games';
+    function readRecent() {
+        try {
+            const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+            return Array.isArray(v) ? v.filter(x => typeof x === 'string') : [];
+        } catch (_) { return []; }
+    }
+    function rememberRecent(game) {
+        const key = game.id || game.rom;
+        try {
+            const ids = readRecent().filter(id => id !== key);
+            ids.unshift(key);
+            localStorage.setItem(RECENT_KEY, JSON.stringify(ids.slice(0, 12)));
+        } catch (_) {}
+        renderRecentShelf();
+    }
+    function renderRecentShelf() {
+        const shelf = document.getElementById('recentShelf');
+        const row = document.getElementById('recentRow');
+        if (!shelf || !row) return;
+        const byKey = new Map(allGames.map(g => [g.id || g.rom, g]));
+        const games = readRecent().map(k => byKey.get(k)).filter(Boolean);
+        row.textContent = '';
+        shelf.hidden = games.length === 0;
+        games.forEach(g => {
+            const item = createEl('button', 'recent-item');
+            item.type = 'button';
+            item.title = `Play ${g.title}`;
+            const art = createEl('span', 'recent-art');
+            if (g.cover !== null) {
+                const img = createEl('img');
+                img.src = g.cover || `covers/${g.id}.png`;
+                img.alt = '';
+                img.loading = 'lazy';
+                img.decoding = 'async';
+                img.addEventListener('error', () => { img.remove(); art.textContent = g.icon || '🎮'; });
+                art.appendChild(img);
+            } else {
+                art.textContent = g.icon || '🎮';
+            }
+            item.appendChild(art);
+            item.appendChild(createEl('span', 'recent-title', g.title));
+            item.addEventListener('click', () => launchGame(g));
+            row.appendChild(item);
+        });
+    }
+    const btnClearRecent = document.getElementById('btnClearRecent');
+    if (btnClearRecent) {
+        btnClearRecent.addEventListener('click', () => {
+            try { localStorage.removeItem(RECENT_KEY); } catch (_) {}
+            renderRecentShelf();
+        });
+    }
 
     // ========================================================
     // 9. Interactive Showcase & Surprise Pick
@@ -5447,14 +5604,8 @@
                 window.location.href = `controller.html?room=${encodeURIComponent(code)}`;
             } else {
                 closeJoinModal();
-                if (cinemaTitle) cinemaTitle.textContent = `${info.title} [P2 GUEST]`;
-                if (cinemaFrame) {
-                    cinemaFrame.src = `player.html?rom=${encodeURIComponent(info.rom)}&title=${encodeURIComponent(info.title)}&room=${encodeURIComponent(code)}&role=guest`;
-                }
-                if (cinemaModal) {
-                    cinemaModal.classList.remove('is-fullscreen');
-                    cinemaModal.classList.add('open');
-                }
+                openCinema(`${info.title} [P2 GUEST]`,
+                    `player.html?rom=${encodeURIComponent(info.rom)}&title=${encodeURIComponent(info.title)}&room=${encodeURIComponent(code)}&role=guest`);
             }
         } catch (err) {
             if (joinRoomError) joinRoomError.textContent = 'Network error checking room.';
@@ -5495,7 +5646,16 @@
         if (e.key === 'Escape') {
             if (cmdPaletteBackdrop && cmdPaletteBackdrop.classList.contains('open')) closePalette();
             if (joinBackdrop && joinBackdrop.classList.contains('open')) closeJoinModal();
-            if (cinemaModal && cinemaModal.classList.contains('open')) closeCinema();
+            if (cinemaModal && cinemaModal.classList.contains('open') && !cinemaLocked) closeCinema();
+        }
+
+        // F toggles fullscreen while a game is open (when focus is outside the game frame).
+        if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat &&
+            cinemaModal && cinemaModal.classList.contains('open')) {
+            const t = e.target;
+            if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) {
+                setCinemaFullscreen(!cinemaModal.classList.contains('is-fullscreen'));
+            }
         }
     });
 

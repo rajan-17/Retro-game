@@ -252,6 +252,7 @@ ALLOWED_JS_FILES = {
     '/js/emulator/jsnes.min.js',
     '/js/emulator/gameboy.min.js',
     '/js/batocera.js',
+    '/js/playlock.js',
     '/js/ps1.js',
     '/js/analytics.js',
     '/js/dashboard.js',
@@ -5449,6 +5450,8 @@ class NexusServerHandler(SimpleHTTPRequestHandler):
 class ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    # Default backlog is 5: a game page opening several parallel downloads could get refused connections on Windows.
+    request_queue_size = 64
 
 
 def main():

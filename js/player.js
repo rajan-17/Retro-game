@@ -259,27 +259,111 @@
         }
     });
 
-    function bindTouch(id, btnCode) {
-        const el = document.getElementById(id);
-        if (!el) return;
-        const down = (e) => { e.preventDefault(); setButton(btnCode, true); };
-        const up = (e) => { e.preventDefault(); setButton(btnCode, false); };
-        el.addEventListener('touchstart', down, { passive: false });
-        el.addEventListener('touchend', up, { passive: false });
-        el.addEventListener('touchcancel', up, { passive: false });
-        el.addEventListener('mousedown', down);
-        el.addEventListener('mouseup', up);
-        el.addEventListener('mouseleave', up);
+    // ---------------------------------------------------------------
+    // Touch gamepad: zone-based thumb tracking (Pointer Events).
+    //  - D-pad: one zone, 8-way with diagonals; slide your thumb freely.
+    //  - A/B: slide between them; the gap between the two presses BOTH.
+    //  - SELECT/START: plain buttons.
+    // Every pointer keeps its own set of held buttons, so multi-touch works.
+    // ---------------------------------------------------------------
+    const pointerButtons = new Map(); // pointerId -> Set(btn)
+    const heldCount = new Map();      // btn -> number of pointers holding it
+    const btnEls = {
+        [ctrl.BUTTON_UP]: document.getElementById('btnUp'),
+        [ctrl.BUTTON_DOWN]: document.getElementById('btnDown'),
+        [ctrl.BUTTON_LEFT]: document.getElementById('btnLeft'),
+        [ctrl.BUTTON_RIGHT]: document.getElementById('btnRight'),
+        [ctrl.BUTTON_A]: document.getElementById('btnA'),
+        [ctrl.BUTTON_B]: document.getElementById('btnB'),
+        [ctrl.BUTTON_SELECT]: document.getElementById('btnSelect'),
+        [ctrl.BUTTON_START]: document.getElementById('btnStart')
+    };
+    const buzz = (ms) => { if (navigator.vibrate) { try { navigator.vibrate(ms); } catch (_) {} } };
+
+    function applyPointerButtons(pointerId, nextSet) {
+        const prev = pointerButtons.get(pointerId) || new Set();
+        let newlyPressed = false;
+        prev.forEach(btn => {
+            if (nextSet.has(btn)) return;
+            const n = (heldCount.get(btn) || 1) - 1;
+            heldCount.set(btn, n);
+            if (n <= 0) {
+                setButton(btn, false);
+                if (btnEls[btn]) btnEls[btn].classList.remove('pressed');
+            }
+        });
+        nextSet.forEach(btn => {
+            if (prev.has(btn)) return;
+            const n = (heldCount.get(btn) || 0) + 1;
+            heldCount.set(btn, n);
+            if (n === 1) {
+                setButton(btn, true);
+                if (btnEls[btn]) btnEls[btn].classList.add('pressed');
+                newlyPressed = true;
+            }
+        });
+        if (nextSet.size) pointerButtons.set(pointerId, nextSet);
+        else pointerButtons.delete(pointerId);
+        if (newlyPressed) buzz(8);
     }
 
-    bindTouch('btnUp', ctrl.BUTTON_UP);
-    bindTouch('btnDown', ctrl.BUTTON_DOWN);
-    bindTouch('btnLeft', ctrl.BUTTON_LEFT);
-    bindTouch('btnRight', ctrl.BUTTON_RIGHT);
-    bindTouch('btnA', ctrl.BUTTON_A);
-    bindTouch('btnB', ctrl.BUTTON_B);
-    bindTouch('btnSelect', ctrl.BUTTON_SELECT);
-    bindTouch('btnStart', ctrl.BUTTON_START);
+    function dpadButtonsAt(zone, x, y) {
+        const r = zone.getBoundingClientRect();
+        const dx = x - (r.left + r.width / 2);
+        const dy = y - (r.top + r.height / 2);
+        const out = new Set();
+        if (Math.hypot(dx, dy) < Math.min(r.width, r.height) * 0.12) return out; // dead zone
+        const a = Math.atan2(dy, dx) * 180 / Math.PI; // 0 = right, 90 = down
+        if (Math.abs(a) < 67.5) out.add(ctrl.BUTTON_RIGHT);
+        if (Math.abs(a) > 112.5) out.add(ctrl.BUTTON_LEFT);
+        if (a > 22.5 && a < 157.5) out.add(ctrl.BUTTON_DOWN);
+        if (a < -22.5 && a > -157.5) out.add(ctrl.BUTTON_UP);
+        return out;
+    }
+
+    function actionButtonsAt(x, y) {
+        const center = el => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, rad: r.width / 2 }; };
+        const a = center(btnEls[ctrl.BUTTON_A]);
+        const b = center(btnEls[ctrl.BUTTON_B]);
+        const dA = Math.hypot(x - a.x, y - a.y);
+        const dB = Math.hypot(x - b.x, y - b.y);
+        const out = new Set();
+        // Thumb resting in the gap between B and A presses both (classic B+A run-jump).
+        if (Math.abs(dA - dB) < a.rad * 0.45 && Math.max(dA, dB) < a.rad * 2.2) {
+            out.add(ctrl.BUTTON_A); out.add(ctrl.BUTTON_B);
+        } else {
+            out.add(dA <= dB ? ctrl.BUTTON_A : ctrl.BUTTON_B);
+        }
+        return out;
+    }
+
+    function bindZone(zone, resolve) {
+        if (!zone) return;
+        zone.style.touchAction = 'none';
+        const update = (e) => applyPointerButtons(e.pointerId, resolve(e.clientX, e.clientY));
+        zone.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            try { zone.setPointerCapture(e.pointerId); } catch (_) {}
+            update(e);
+        });
+        zone.addEventListener('pointermove', (e) => { if (pointerButtons.has(e.pointerId)) update(e); });
+        const release = (e) => applyPointerButtons(e.pointerId, new Set());
+        zone.addEventListener('pointerup', release);
+        zone.addEventListener('pointercancel', release);
+        zone.addEventListener('lostpointercapture', release);
+        zone.addEventListener('contextmenu', e => e.preventDefault());
+    }
+
+    const dpadZone = document.querySelector('.dpad-grid');
+    bindZone(dpadZone, (x, y) => dpadButtonsAt(dpadZone, x, y));
+    bindZone(document.querySelector('.nexus-action-cluster'), actionButtonsAt);
+    bindZone(btnEls[ctrl.BUTTON_SELECT], () => new Set([ctrl.BUTTON_SELECT]));
+    bindZone(btnEls[ctrl.BUTTON_START], () => new Set([ctrl.BUTTON_START]));
+
+    // Release everything if the page loses focus mid-press (no stuck buttons).
+    const releaseAllTouch = () => { Array.from(pointerButtons.keys()).forEach(id => applyPointerButtons(id, new Set())); };
+    window.addEventListener('blur', releaseAllTouch);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllTouch(); });
 
     let lastGamepadButtons = {};
     function pollGamepad() {
@@ -301,16 +385,35 @@
             check(13, ctrl.BUTTON_DOWN);
             check(14, ctrl.BUTTON_LEFT);
             check(15, ctrl.BUTTON_RIGHT);
+            // Left analog stick doubles as the D-pad.
+            const ax = gp.axes || [];
+            const stick = (dir, on) => {
+                const key = 'axis' + dir;
+                if (on !== !!lastGamepadButtons[key]) {
+                    lastGamepadButtons[key] = on;
+                    setButton(dir, on);
+                }
+            };
+            if (ax.length >= 2) {
+                stick(ctrl.BUTTON_LEFT, ax[0] < -0.5);
+                stick(ctrl.BUTTON_RIGHT, ax[0] > 0.5);
+                stick(ctrl.BUTTON_UP, ax[1] < -0.5);
+                stick(ctrl.BUTTON_DOWN, ax[1] > 0.5);
+            }
         }
         requestAnimationFrame(pollGamepad);
     }
     pollGamepad();
 
     // HUD Controls
+    if (window.NexusPlayLock) {
+        NexusPlayLock.mount(document.querySelector('.hud-actions'), { buttonClass: 'hud-btn' });
+    }
     document.getElementById('btnToggleSound').addEventListener('click', () => {
         soundMuted = !soundMuted;
         initAudio();
-        document.getElementById('btnToggleSound').textContent = soundMuted ? 'SFX: OFF' : 'SFX: ON';
+        document.getElementById('btnToggleSound').textContent = soundMuted ? '🔇 SFX' : '🔊 SFX';
+        document.getElementById('btnToggleSound').classList.toggle('is-off', soundMuted);
         if (isGuestMode && remoteVideo) {
             remoteVideo.muted = soundMuted;
         }
@@ -325,11 +428,27 @@
     document.getElementById('btnToggleScanlines').addEventListener('click', () => {
         const show = scanlines.style.display !== 'none';
         scanlines.style.display = show ? 'none' : 'block';
-        document.getElementById('btnToggleScanlines').textContent = show ? 'CRT: OFF' : 'CRT: ON';
+        document.getElementById('btnToggleScanlines').classList.toggle('is-off', show);
     });
 
+    // RESET needs a second tap within 2s so a stray touch never wipes progress.
+    let resetArmedUntil = 0;
+    let resetArmTimer = null;
     document.getElementById('btnReset').addEventListener('click', () => {
         if (isGuestMode) return;
+        const resetBtn = document.getElementById('btnReset');
+        if (Date.now() > resetArmedUntil) {
+            resetArmedUntil = Date.now() + 2000;
+            resetBtn.textContent = 'TAP AGAIN';
+            resetBtn.classList.add('armed');
+            clearTimeout(resetArmTimer);
+            resetArmTimer = setTimeout(() => { resetBtn.textContent = '↺ RESET'; resetBtn.classList.remove('armed'); }, 2000);
+            return;
+        }
+        resetArmedUntil = 0;
+        clearTimeout(resetArmTimer);
+        resetBtn.textContent = '↺ RESET';
+        resetBtn.classList.remove('armed');
         if (isGameBoy && window.NexusGameBoy) {
             NexusGameBoy.reset();
         } else if (nes && romLoaded) {
